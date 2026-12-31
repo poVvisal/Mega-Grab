@@ -1,9 +1,9 @@
 {
   "manifest_version": 2,
-  "description": "Universal Chrome/Edge/Firefox media downloader: opt-in HLS/MP4 prefetcher & TS-to-MP4 remuxer, Telegram WebK downloader, and YouTube Downloader.",
+  "description": "Universal Chrome/Edge/Firefox media downloader: opt-in HLS/MP4 prefetcher & remuxer, Telegram WebK/WebA downloader, and YouTube Downloader.",
   "browser_specific_settings": {
     "gecko": {
-      "id": "lemme-grab-hls@lemme-grab-hls.local",
+      "id": "mega-grab@mega-grab.local",
       "strict_min_version": "128.0"
     }
   },
@@ -39,7 +39,7 @@
     ]
   },
   "browser_action": {
-    "default_title": "Lemme Grab HLS",
+    "default_title": "Mega Grab",
     "default_popup": "popup.html",
     "default_icon": {
       "16": "icons/icon16.png",

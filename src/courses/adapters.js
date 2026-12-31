@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Tier 2 In-Browser Course Adapters & Attachment Scanner
+ * Mega Grab — Tier 2 In-Browser Course Adapters & Attachment Scanner
  *
  * Exposes `window.__LGH_COURSES__` (and `globalThis.__LGH_COURSES__` in Node.js for unit tests).
  * Runs strictly inside allowlisted top-level tabs where the user is already signed in.

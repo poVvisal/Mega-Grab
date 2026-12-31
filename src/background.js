@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Background Service Worker / Event Page
+ * Mega Grab — Background Service Worker / Event Page
  *
  * Responsibilities:
  * 1. Strictly opt-in domain allowlist (*.domain.com matching) & user settings.

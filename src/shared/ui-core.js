@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Shared UI Core (Tokens, Official Lucide Icons, Helpers & WAI-ARIA Primitives)
+ * Mega Grab — Shared UI Core (Tokens, Official Lucide Icons, Helpers & WAI-ARIA Primitives)
  *
  * Single source of truth consumed by:
  * - src/popup.js (extension toolbar popup)

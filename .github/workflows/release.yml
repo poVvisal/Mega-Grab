@@ -102,7 +102,7 @@ jobs:
             gh release create "$TAG" \
               dist/*.zip dist/*.xpi dist/SHA256SUMS.txt \
               --target "$GITHUB_SHA" \
-              --title "lemme-grab-hls $TAG" \
+              --title "Mega Grab $TAG" \
               --generate-notes \
               "${EXTRA_ARGS[@]}"
           fi

@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 /**
- * Zero-dependency Chrome/Edge (MV3) & Firefox (MV2) extension builder & packager for Lemme Grab HLS.
+ * Zero-dependency Chrome/Edge (MV3) & Firefox (MV2) extension builder & packager for Mega Grab.
  *
  * Usage:
  *   node scripts/build.mjs                    # Build unpacked dist/chrome and dist/firefox

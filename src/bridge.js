@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — ISOLATED World Content Bridge
+ * Mega Grab — ISOLATED World Content Bridge
  *
  * Bridges the page's MAIN world (engine.js & ui.js) with background.js:
  * - Syncs editorial light/dark theme (html[data-lgh-theme]) & settings

@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — MAIN World HLS In-Memory Prefetcher, Cache & Universal Downloader
+ * Mega Grab — MAIN World HLS In-Memory Prefetcher, Cache & Universal Downloader
  *
  * Upgraded from v4.0 Violentmonkey userscript for cross-browser Manifest V3:
  * - Intercepts fetch & XMLHttpRequest at document_start + PerformanceObserver + <video> scanner

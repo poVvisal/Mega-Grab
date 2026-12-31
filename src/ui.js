@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Universal Player Bar UI (Top Frame Shadow DOM)
+ * Mega Grab — Universal Player Bar UI (Top Frame Shadow DOM)
  *
  * Runs only in the top-level window (window.self === window.top) inside an
  * open Shadow DOM. Consumes window.__LGH_UI__ (shared tokens, Lucide icons,

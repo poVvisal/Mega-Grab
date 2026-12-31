@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Pure Tier 1 Stream Detection, Filtering, Grouping & Validation Utilities
+ * Mega Grab — Pure Tier 1 Stream Detection, Filtering, Grouping & Validation Utilities
  *
  * Exposes `window.__LGH_UTILS__` (and `globalThis.__LGH_UTILS__` in Node.js for unit tests).
  * Pure logic only — never touches `chrome.*` or the DOM.

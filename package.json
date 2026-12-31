@@ -1,9 +1,14 @@
 {
-  "name": "lemme-grab-hls",
+  "name": "mega-grab",
   "version": "1.0.0",
   "private": true,
   "type": "module",
-  "description": "Universal Chrome/Edge/Firefox media downloader (HLS/MP4, Telegram WebK, and YouTube).",
+  "description": "Universal Chrome/Edge/Firefox media downloader (HLS/MP4, Telegram WebK/WebA, and YouTube).",
+  "homepage": "https://github.com/poVvisal/Mega-Grab",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/poVvisal/Mega-Grab.git"
+  },
   "license": "MIT",
   "engines": {
     "node": ">=18"

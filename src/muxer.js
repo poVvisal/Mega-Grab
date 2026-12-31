@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Zero-Dependency In-Browser Media Container Remuxer & Muxer
+ * Mega Grab — Zero-Dependency In-Browser Media Container Remuxer & Muxer
  *
  * Capabilities:
  * 1. MPEG-TS (.ts) -> ISO BMFF (.mp4) remuxing (H.264/AVC video + AAC ADTS or MP3 audio).

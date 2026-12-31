@@ -1,5 +1,5 @@
 /**
- * Lemme Grab HLS — Tier 2 Iframe & Embed Player Extractors
+ * Mega Grab — Tier 2 Iframe & Embed Player Extractors
  *
  * Exposes `window.__LGH_EMBEDS__` (and `globalThis.__LGH_EMBEDS__` in Node.js for unit tests).
  * Supports:

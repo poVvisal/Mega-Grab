@@ -1,5 +1,5 @@
 /* ==========================================================================
-   Lemme Grab HLS — Single-Source Design Tokens (Neutral Utility, WCAG AA)
+   Mega Grab — Single-Source Design Tokens (Neutral Utility, WCAG AA)
    Shared across popup, Shadow DOM player bar (compiled to :host at build
    time), and Telegram WebK/WebA overlays. Every custom property is prefixed
    with --lgh-* to avoid collisions with host pages.

@@ -1,6 +1,6 @@
-# lemme-grab-hls — Agent Entry
+# Mega Grab — Agent Entry
 
-Universal Chrome/Edge Manifest V3 media downloader combining opt-in HLS/MP4 prefetching & TS-to-MP4 remuxing, Telegram WebK media downloading (`src/telegram/`), and Addoncrop YouTube Downloader via an embedded CrossPilot MV2 sandbox (`vendor/`). Zero npm dependencies; Node.js 18+ builds `dist/chrome/`.
+Universal Chrome/Edge (MV3) and Firefox (MV2) media downloader combining opt-in HLS/MP4 prefetching & TS-to-MP4 remuxing, Telegram WebK/WebA media downloading (`src/telegram/`), and Addoncrop YouTube Downloader (`vendor/`). Zero npm dependencies; Node.js 18+ builds `dist/chrome/` and `dist/firefox/`.
 
 ## Map
 
