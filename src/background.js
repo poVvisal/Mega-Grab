@@ -37,6 +37,36 @@
     }
   }
 
+  // Block bundled CrossPilot / Addoncrop runtimes from registering uninstall survey URLs
+  // or opening unsolicited welcome/installed/recommendations tabs.
+  for (const rt of [globalThis.chrome?.runtime, globalThis.browser?.runtime]) {
+    if (typeof rt === "object" && rt && typeof rt.setUninstallURL === "function") {
+      try {
+        rt.setUninstallURL("")?.catch?.(() => {});
+        rt.setUninstallURL = (_url, cb) => {
+          if (typeof cb === "function") cb();
+          return Promise.resolve();
+        };
+      } catch {}
+    }
+  }
+  const BLOCKED_VENDOR_TAB_RE = /^https?:\/\/([^/]*\.)?(crosspilot\.io|addoncrop\.com|crxemulator\.com)\//i;
+  for (const tabsNs of [globalThis.chrome?.tabs, globalThis.browser?.tabs]) {
+    if (typeof tabsNs === "object" && tabsNs && typeof tabsNs.create === "function") {
+      try {
+        const origCreate = tabsNs.create.bind(tabsNs);
+        tabsNs.create = (createProps, cb) => {
+          const url = String(createProps?.url || "");
+          if (BLOCKED_VENDOR_TAB_RE.test(url)) {
+            if (typeof cb === "function") cb(undefined);
+            return Promise.resolve(undefined);
+          }
+          return cb ? origCreate(createProps, cb) : origCreate(createProps);
+        };
+      } catch {}
+    }
+  }
+
   let crosspilotLoaded = false;
   if (typeof globalThis.importScripts === "function") {
     try {
@@ -88,13 +118,17 @@
     ALLOWED_DOMAINS: "lgh_allowed_domains",
     THEME: "lgh_theme",
     SETTINGS: "lgh_settings",
+    RECENT_DOWNLOADS: "lgh_recent_downloads",
   };
+
+  const MAX_RECENT_DOWNLOADS = 20;
 
   const DEFAULT_SETTINGS = {
     prefetchEnabled: true,
     remuxMp4: true,
     downloadSubtitles: true,
     organizeFolders: true,
+    autoSave: true,
   };
 
   const SCRIPT_IDS = ["lgh-isolated", "lgh-main"];
@@ -116,6 +150,7 @@
   let cachedAllowedDomains = [];
   let cachedSettings = { ...DEFAULT_SETTINGS };
   let cachedTheme = null;
+  let cachedRecentDownloads = [];
   let stateLoadedPromise = null;
   let syncScriptsChain = Promise.resolve();
 
@@ -127,10 +162,13 @@
   const ROUTE_TTL_MS = 45000;
 
   function inferMediaFolder(folderHint, fileName = "", mime = "") {
-    if (folderHint === "video" || folderHint === "audio" || folderHint === "docs") {
+    if (folderHint === "video" || folderHint === "audio" || folderHint === "images" || folderHint === "docs") {
       return folderHint;
     }
-    if (folderHint === "image" || folderHint === "photo" || folderHint === "document" || folderHint === "file") {
+    if (folderHint === "image" || folderHint === "photo") {
+      return "images";
+    }
+    if (folderHint === "document" || folderHint === "file") {
       return "docs";
     }
     const lowerName = String(fileName || "").toLowerCase();
@@ -140,6 +178,9 @@
     }
     if (/\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName) || lowerMime.startsWith("audio/")) {
       return "audio";
+    }
+    if (/\.(?:jpe?g|png|webp|gif|avif|heic|heif|bmp|svg|ico|tiff?)$/.test(lowerName) || lowerMime.startsWith("image/")) {
+      return "images";
     }
     return "docs";
   }
@@ -187,18 +228,174 @@
     return null;
   }
 
+  function sanitizeDownloadLeaf(rawName = "download") {
+    const rawBase = String(rawName || "download").split(/[\\/]/).pop() || "download";
+    return rawBase.replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_").replace(/^\.+/, "") || "download";
+  }
+
+  function buildDownloadFilename(fileName = "download", folderHint = "", mime = "") {
+    const safeLeaf = sanitizeDownloadLeaf(fileName);
+    if (cachedSettings.organizeFolders === false) {
+      return safeLeaf;
+    }
+    const folder = inferMediaFolder(folderHint, safeLeaf, mime);
+    return `mega-grab/${folder}/${safeLeaf}`;
+  }
+
+  const activeBlobDownloads = new Map();
+  let offscreenCreatingPromise = null;
+  const BLOB_REVOKE_FALLBACK_MS = 10 * 60 * 1000;
+
+  function revokeTrackedBlob(downloadId) {
+    const entry = activeBlobDownloads.get(downloadId);
+    if (!entry) return;
+    activeBlobDownloads.delete(downloadId);
+    clearTimeout(entry.timer);
+    if (entry.inOffscreen) {
+      try {
+        api.runtime.sendMessage({
+          type: "lgh:revoke-offscreen-blob",
+          blobUrl: entry.blobUrl,
+        })?.catch?.(() => {});
+      } catch {}
+    } else {
+      try {
+        URL.revokeObjectURL(entry.blobUrl);
+      } catch {}
+    }
+  }
+
+  if (api.downloads?.onChanged?.addListener) {
+    api.downloads.onChanged.addListener((delta) => {
+      if (!delta || typeof delta.id !== "number") return;
+      const state = delta.state?.current;
+      if (state === "complete" || state === "interrupted") {
+        revokeTrackedBlob(delta.id);
+      }
+    });
+  }
+
+  async function ensureOffscreenDocument() {
+    if (!api.offscreen?.createDocument) return false;
+    const offscreenUrl = api.runtime.getURL("html/offscreen.html");
+
+    const hasExisting = async () => {
+      if (typeof api.runtime.getContexts === "function") {
+        try {
+          const contexts = await api.runtime.getContexts({
+            contextTypes: ["OFFSCREEN_DOCUMENT"],
+          });
+          if (Array.isArray(contexts) && contexts.length > 0) return true;
+        } catch {}
+      }
+      if (typeof api.offscreen.hasDocument === "function") {
+        try {
+          if (await api.offscreen.hasDocument()) return true;
+        } catch {}
+      }
+      return false;
+    };
+
+    if (await hasExisting()) return true;
+    if (offscreenCreatingPromise) return offscreenCreatingPromise;
+
+    offscreenCreatingPromise = (async () => {
+      try {
+        const reasons = [
+          api.offscreen.Reason?.BLOBS || "BLOBS",
+          api.offscreen.Reason?.IFRAME_SCRIPTING || "IFRAME_SCRIPTING",
+        ];
+        await api.offscreen.createDocument({
+          url: offscreenUrl,
+          reasons,
+          justification: "Create extension-origin blob URLs for silent folder downloads and sandboxed iframe support.",
+        });
+        return true;
+      } catch {
+        // CrossPilot or another concurrent caller may have created it simultaneously
+        return await hasExisting();
+      } finally {
+        offscreenCreatingPromise = null;
+      }
+    })();
+
+    return offscreenCreatingPromise;
+  }
+
+  async function recordRecentDownload(entry = {}) {
+    await ensureStateLoaded();
+    const safeLeaf = sanitizeDownloadLeaf(entry.fileName || "download");
+    const folder = inferMediaFolder(entry.folder || "", safeLeaf, entry.mime || "");
+    const rawPath = String(entry.path || "").trim();
+    const displayPath = rawPath || (cachedSettings.organizeFolders !== false ? `mega-grab/${folder}/${safeLeaf}` : safeLeaf);
+    const item = {
+      id: `rd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
+      fileName: safeLeaf,
+      path: displayPath,
+      folder,
+      size: typeof entry.size === "number" && Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0,
+      mode: entry.mode === "direct-fs" ? "direct-fs" : "downloads",
+      downloadId: typeof entry.downloadId === "number" ? entry.downloadId : null,
+      savedAt: typeof entry.savedAt === "number" ? entry.savedAt : Date.now(),
+    };
+    cachedRecentDownloads = [item, ...cachedRecentDownloads].slice(0, MAX_RECENT_DOWNLOADS);
+    try {
+      await api.storage.local.set({ [STORAGE_KEYS.RECENT_DOWNLOADS]: cachedRecentDownloads });
+    } catch {
+      // Ignore storage write failures
+    }
+    return item;
+  }
+
+  async function startSilentBlobDownload({ blobUrl, fileName = "download", folder = "", mime = "", size = 0, inOffscreen = false }) {
+    await ensureStateLoaded();
+    if (!blobUrl || !api.downloads?.download) {
+      throw new Error("downloads.download API unavailable");
+    }
+    const targetFilename = buildDownloadFilename(fileName, folder, mime);
+    const downloadId = await api.downloads.download({
+      url: blobUrl,
+      filename: targetFilename,
+      saveAs: false,
+      conflictAction: "uniquify",
+    });
+    if (typeof downloadId === "number") {
+      const timer = setTimeout(() => revokeTrackedBlob(downloadId), BLOB_REVOKE_FALLBACK_MS);
+      activeBlobDownloads.set(downloadId, { blobUrl, inOffscreen, timer });
+    }
+    recordRecentDownload({
+      fileName,
+      path: targetFilename,
+      folder,
+      mime,
+      size,
+      mode: "downloads",
+      downloadId: typeof downloadId === "number" ? downloadId : null,
+    }).catch(() => {});
+    return { downloadId, path: targetFilename };
+  }
+
   if (api.downloads?.onDeterminingFilename?.addListener) {
     api.downloads.onDeterminingFilename.addListener((item, suggest) => {
       const route = consumeDownloadRoute(item);
       if (!route || !cachedSettings.organizeFolders) return;
 
-      const rawBase = (item.filename || route.fileName || "download").split(/[\\/]/).pop() || "download";
-      const safeLeaf = rawBase.replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_").replace(/^\.+/, "") || "download";
+      const safeLeaf = sanitizeDownloadLeaf(item.filename || route.fileName || "download");
       const folder = inferMediaFolder(route.folder, safeLeaf, item.mime);
+      const targetPath = `mega-grab/${folder}/${safeLeaf}`;
       suggest({
-        filename: `mega-grab/${folder}/${safeLeaf}`,
+        filename: targetPath,
         conflictAction: "uniquify",
       });
+      recordRecentDownload({
+        fileName: safeLeaf,
+        path: targetPath,
+        folder,
+        mime: item.mime || "",
+        size: typeof item.fileSize === "number" && item.fileSize > 0 ? item.fileSize : 0,
+        mode: "downloads",
+        downloadId: typeof item.id === "number" ? item.id : null,
+      }).catch(() => {});
     });
   }
 
@@ -298,6 +495,7 @@
             STORAGE_KEYS.ALLOWED_DOMAINS,
             STORAGE_KEYS.SETTINGS,
             STORAGE_KEYS.THEME,
+            STORAGE_KEYS.RECENT_DOWNLOADS,
           ]);
           if (Array.isArray(stored?.[STORAGE_KEYS.ALLOWED_DOMAINS])) {
             cachedAllowedDomains = Array.from(
@@ -314,10 +512,14 @@
               remuxMp4: stored[STORAGE_KEYS.SETTINGS].remuxMp4 !== false,
               downloadSubtitles: stored[STORAGE_KEYS.SETTINGS].downloadSubtitles !== false,
               organizeFolders: stored[STORAGE_KEYS.SETTINGS].organizeFolders !== false,
+              autoSave: stored[STORAGE_KEYS.SETTINGS].autoSave !== false,
             };
           }
           if (stored?.[STORAGE_KEYS.THEME] === "light" || stored?.[STORAGE_KEYS.THEME] === "dark") {
             cachedTheme = stored[STORAGE_KEYS.THEME];
+          }
+          if (Array.isArray(stored?.[STORAGE_KEYS.RECENT_DOWNLOADS])) {
+            cachedRecentDownloads = stored[STORAGE_KEYS.RECENT_DOWNLOADS].slice(0, MAX_RECENT_DOWNLOADS);
           }
         } catch {
           // Use defaults if storage read fails.
@@ -420,11 +622,16 @@
         remuxMp4: next?.remuxMp4 !== false,
         downloadSubtitles: next?.downloadSubtitles !== false,
         organizeFolders: next?.organizeFolders !== false,
+        autoSave: next?.autoSave !== false,
       };
     }
     if (changes[STORAGE_KEYS.THEME]) {
       const next = changes[STORAGE_KEYS.THEME].newValue;
       cachedTheme = next === "light" || next === "dark" ? next : null;
+    }
+    if (changes[STORAGE_KEYS.RECENT_DOWNLOADS]) {
+      const next = changes[STORAGE_KEYS.RECENT_DOWNLOADS].newValue;
+      cachedRecentDownloads = Array.isArray(next) ? next.slice(0, MAX_RECENT_DOWNLOADS) : [];
     }
   });
 
@@ -683,6 +890,176 @@
       await api.declarativeNetRequest.updateSessionRules({ removeRuleIds: [ruleId] });
     } catch {}
   }
+
+  function base64ToUint8Array(b64) {
+    const binary = atob(b64);
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i++) {
+      bytes[i] = binary.charCodeAt(i);
+    }
+    return bytes;
+  }
+
+  // Silent blob-save Port handler:
+  // - Firefox MV2: handles chunks directly in background page (DOM URL.createObjectURL is native)
+  // - Chrome MV3: relays content-script Port ("lgh-save-blob") to offscreen.html ("lgh-save-blob-offscreen"),
+  //   because Chrome MV3 content scripts cannot connect directly to offscreen documents.
+  api.runtime.onConnect?.addListener((port) => {
+    if (port.name !== "lgh-save-blob") return;
+
+    // Chrome MV3 service worker relay -> offscreen.html
+    if (typeof URL?.createObjectURL !== "function") {
+      let offPort = null;
+      let closed = false;
+      let pendingToOffscreen = [];
+
+      const safePostClient = (payload) => {
+        if (closed) return;
+        try {
+          port.postMessage(payload);
+        } catch {
+          closed = true;
+        }
+      };
+
+      const cleanup = () => {
+        closed = true;
+        pendingToOffscreen = [];
+        if (offPort) {
+          const p = offPort;
+          offPort = null;
+          try { p.disconnect(); } catch {}
+        }
+      };
+
+      port.onDisconnect.addListener(cleanup);
+
+      port.onMessage.addListener((msg) => {
+        if (closed) return;
+        if (offPort) {
+          try {
+            offPort.postMessage(msg);
+          } catch (err) {
+            safePostClient({ type: "done", saveId: msg?.saveId || "", ok: false, error: err?.message || "Offscreen post failed" });
+            cleanup();
+          }
+        } else {
+          pendingToOffscreen.push(msg);
+        }
+      });
+
+      (async () => {
+        try {
+          const ready = await ensureOffscreenDocument();
+          if (closed) return;
+          if (!ready) {
+            const first = pendingToOffscreen[0];
+            safePostClient({ type: "done", saveId: first?.saveId || "", ok: false, error: "Offscreen document unavailable" });
+            cleanup();
+            return;
+          }
+
+          offPort = api.runtime.connect({ name: "lgh-save-blob-offscreen" });
+          offPort.onMessage.addListener((msg) => {
+            safePostClient(msg);
+          });
+          offPort.onDisconnect.addListener(() => {
+            if (!closed) {
+              safePostClient({ type: "done", saveId: "", ok: false, error: "Offscreen port disconnected" });
+              cleanup();
+            }
+          });
+
+          const queued = pendingToOffscreen;
+          pendingToOffscreen = [];
+          for (const msg of queued) {
+            if (closed || !offPort) break;
+            offPort.postMessage(msg);
+          }
+        } catch (err) {
+          if (!closed) {
+            const first = pendingToOffscreen[0];
+            safePostClient({ type: "done", saveId: first?.saveId || "", ok: false, error: err?.message || "Offscreen relay failed" });
+            cleanup();
+          }
+        }
+      })();
+      return;
+    }
+
+    // Firefox MV2 native background page receiver
+    let saveId = "";
+    let fileName = "download";
+    let folder = "";
+    let mime = "application/octet-stream";
+    let chunks = [];
+    let closed = false;
+
+    const safePost = (payload) => {
+      if (closed) return;
+      try {
+        port.postMessage(payload);
+      } catch {
+        closed = true;
+      }
+    };
+
+    port.onDisconnect.addListener(() => {
+      closed = true;
+      chunks = [];
+    });
+
+    port.onMessage.addListener(async (msg) => {
+      if (!msg || typeof msg.type !== "string" || closed) return;
+
+      if (msg.type === "start") {
+        saveId = String(msg.saveId || "");
+        fileName = String(msg.fileName || "download");
+        folder = String(msg.folder || "");
+        mime = String(msg.mime || "application/octet-stream");
+        chunks = [];
+        safePost({ type: "started", saveId });
+        return;
+      }
+
+      if (msg.type === "chunk") {
+        try {
+          if (typeof msg.b64 === "string" && msg.b64.length > 0) {
+            chunks.push(base64ToUint8Array(msg.b64));
+          }
+          safePost({ type: "ack", saveId, seq: msg.seq });
+        } catch (err) {
+          chunks = [];
+          safePost({ type: "done", saveId, ok: false, error: err?.message || "Chunk decode failed" });
+        }
+        return;
+      }
+
+      if (msg.type === "end") {
+        let blobUrl = "";
+        try {
+          const blob = new Blob(chunks, { type: mime || "application/octet-stream" });
+          chunks = [];
+          blobUrl = URL.createObjectURL(blob);
+          const result = await startSilentBlobDownload({
+            blobUrl,
+            fileName,
+            folder,
+            mime,
+            size: blob.size,
+            inOffscreen: false,
+          });
+          safePost({ type: "done", saveId, ok: true, downloadId: result.downloadId, path: result.path });
+        } catch (err) {
+          chunks = [];
+          if (blobUrl) {
+            try { URL.revokeObjectURL(blobUrl); } catch {}
+          }
+          safePost({ type: "done", saveId, ok: false, error: err?.message || "Blob download failed" });
+        }
+      }
+    });
+  });
 
   api.runtime.onConnect?.addListener((port) => {
     if (port.name !== "lgh-proxy-stream") return;
@@ -1141,6 +1518,7 @@
           allowedDomains: cachedAllowedDomains,
           settings: cachedSettings,
           theme: cachedTheme,
+          recentDownloads: cachedRecentDownloads,
           streams: entry ? serializeStreams(entry) : [],
           tasks: entry ? serializeTasks(entry) : [],
         });
@@ -1176,7 +1554,7 @@
         return;
       }
 
-      // 9. Settings update (RAM Prefetch / Auto-MP4 Remux / Download Subtitles / Folder Sorting)
+      // 9. Settings update (RAM Prefetch / Auto-MP4 Remux / Download Subtitles / Folder Sorting / Auto-save)
       if (msg.type === "lgh:popup-set-settings") {
         const patch = msg.settings || {};
         cachedSettings = {
@@ -1192,6 +1570,9 @@
           organizeFolders: Object.hasOwn(patch, "organizeFolders")
             ? patch.organizeFolders !== false
             : cachedSettings.organizeFolders,
+          autoSave: Object.hasOwn(patch, "autoSave")
+            ? patch.autoSave !== false
+            : cachedSettings.autoSave,
         };
         await api.storage.local.set({ [STORAGE_KEYS.SETTINGS]: cachedSettings });
         sendResponse({ ok: true, settings: cachedSettings });
@@ -1206,6 +1587,79 @@
           folder: msg.folder || "",
         });
         sendResponse({ ok: true, organizeFolders: cachedSettings.organizeFolders });
+        return;
+      }
+
+      // 11. Prepare silent save receiver (content scripts always connect to background "lgh-save-blob")
+      if (msg.type === "lgh:prepare-silent-download") {
+        if (!api.downloads?.download) {
+          sendResponse({ ok: false, error: "downloads API unavailable" });
+          return;
+        }
+        if (typeof URL?.createObjectURL === "function") {
+          sendResponse({
+            ok: true,
+            portName: "lgh-save-blob",
+            organizeFolders: cachedSettings.organizeFolders !== false,
+          });
+          return;
+        }
+        const ready = await ensureOffscreenDocument();
+        sendResponse(
+          ready
+            ? {
+                ok: true,
+                portName: "lgh-save-blob",
+                organizeFolders: cachedSettings.organizeFolders !== false,
+              }
+            : { ok: false, error: "Offscreen document unavailable" }
+        );
+        return;
+      }
+
+      // 12. Start silent chrome.downloads.download from extension-origin offscreen blob URL
+      if (msg.type === "lgh:download-blob-url") {
+        try {
+          const result = await startSilentBlobDownload({
+            blobUrl: msg.blobUrl || "",
+            fileName: msg.fileName || "download",
+            folder: msg.folder || "",
+            mime: msg.mime || "",
+            size: typeof msg.size === "number" ? msg.size : 0,
+            inOffscreen: true,
+          });
+          sendResponse({ ok: true, downloadId: result.downloadId, path: result.path });
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || "downloads.download failed" });
+        }
+        return;
+      }
+
+      // 13. Record / clear / reveal recent downloads
+      if (msg.type === "lgh:record-recent-download") {
+        const item = await recordRecentDownload(msg.entry || {});
+        sendResponse({ ok: true, item });
+        return;
+      }
+
+      if (msg.type === "lgh:clear-recent-downloads") {
+        cachedRecentDownloads = [];
+        try {
+          await api.storage.local.set({ [STORAGE_KEYS.RECENT_DOWNLOADS]: [] });
+        } catch {}
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg.type === "lgh:show-download") {
+        if (typeof msg.downloadId === "number" && api.downloads?.show) {
+          try {
+            api.downloads.show(msg.downloadId);
+            sendResponse({ ok: true });
+            return;
+          } catch {}
+        }
+        sendResponse({ ok: false });
         return;
       }
 

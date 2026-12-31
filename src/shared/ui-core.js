@@ -68,6 +68,13 @@
     subtitles: '<rect width="18" height="14" x="3" y="5" rx="2"/><path d="M7 15h4M15 15h2M7 11h2M13 11h4"/>',
     checkCheck: '<path d="M18 6 7 17l-5-5"/><path d="m22 10-7.5 7.5L13 16"/>',
     arrowUpRight: '<path d="M7 7h10v10"/><path d="M7 17 17 7"/>',
+    folder: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+    folderOpen: '<path d="m6 14 1.5-2.9A2 2 0 0 1 9.24 10H20a2 2 0 0 1 1.94 2.5l-1.54 6a2 2 0 0 1-1.95 1.5H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h3.9a2 2 0 0 1 1.69.9l.81 1.2a2 2 0 0 0 1.67.9H18a2 2 0 0 1 2 2v2"/>',
+    folderCheck: '<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/><path d="m9 13 2 2 4-4"/>',
+    chevronsUpDown: '<path d="m7 15 5 5 5-5"/><path d="m7 9 5-5 5 5"/>',
+    chevronsDownUp: '<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>',
+    copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+    image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
   };
 
   function lucideIcon(name, size = 16, strokeWidth = 2) {
@@ -293,14 +300,49 @@
     };
   }
 
+  const lastTabIndicatorState = new Map();
+
+  function prefersReducedMotion() {
+    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches);
+  }
+
   /**
-   * Accessible WAI-ARIA Segmented Tabs primitive (`role="tablist"` + roving tabindex + arrow keys).
+   * Contextual icon swap (Principle 7: scale 0.25 -> 1, opacity 0 -> 1, blur 4px -> 0px,
+   * cubic-bezier(0.2, 0, 0, 1), bounce 0). Respects prefers-reduced-motion.
+   */
+  function animateIconSwap(container, svgMarkup, { animate = true } = {}) {
+    if (!container) return;
+    container.innerHTML = svgMarkup;
+    if (!animate || prefersReducedMotion()) return;
+    const svg = container.firstElementChild;
+    if (!svg || typeof svg.animate !== "function") return;
+    try {
+      svg.animate(
+        [
+          { opacity: 0, transform: "scale(0.25)", filter: "blur(4px)" },
+          { opacity: 1, transform: "scale(1)", filter: "blur(0px)" },
+        ],
+        { duration: 220, easing: "cubic-bezier(0.2, 0, 0, 1)" }
+      );
+    } catch {
+      // Ignore WAAPI errors in restricted contexts
+    }
+  }
+
+  /**
+   * Accessible WAI-ARIA Segmented Tabs primitive (`role="tablist"` + roving tabindex + arrow keys)
+   * with a sliding background pill indicator that persists position across re-renders.
    */
   function createSegmentedTabs({ ariaLabel = "Filter", tabs = [], activeId, onChange, className = "lgh-tabs", tabClassName = "lgh-tab" }) {
     const list = document.createElement("div");
     list.className = className;
     list.setAttribute("role", "tablist");
     list.setAttribute("aria-label", ariaLabel);
+
+    const indicator = document.createElement("span");
+    indicator.className = "lgh-tabs-indicator";
+    indicator.setAttribute("aria-hidden", "true");
+    list.appendChild(indicator);
 
     const buttons = [];
     for (const tab of tabs) {
@@ -338,6 +380,49 @@
       list.appendChild(btn);
     }
 
+    const syncIndicator = () => {
+      const activeBtn = buttons.find((b) => b.classList.contains("is-active")) || buttons[0];
+      if (!activeBtn) return;
+      const nextLeft = activeBtn.offsetLeft;
+      const nextWidth = activeBtn.offsetWidth;
+      if (!nextWidth) return;
+
+      const prev = lastTabIndicatorState.get(ariaLabel);
+      const shouldSlide =
+        prev &&
+        prev.tabId !== activeBtn.dataset.tabId &&
+        !prefersReducedMotion();
+
+      if (shouldSlide) {
+        indicator.style.transition = "none";
+        indicator.style.width = `${prev.width}px`;
+        indicator.style.transform = `translateX(${prev.left}px)`;
+        // Force style flush so the browser interpolates from previous tab to active tab
+        void indicator.offsetWidth;
+        indicator.style.transition = "";
+      } else {
+        indicator.style.transition = "none";
+      }
+
+      indicator.style.width = `${nextWidth}px`;
+      indicator.style.transform = `translateX(${nextLeft}px)`;
+      indicator.dataset.ready = "true";
+
+      lastTabIndicatorState.set(ariaLabel, {
+        tabId: activeBtn.dataset.tabId,
+        left: nextLeft,
+        width: nextWidth,
+      });
+
+      if (!shouldSlide) {
+        requestAnimationFrame(() => {
+          indicator.style.transition = "";
+        });
+      }
+    };
+
+    requestAnimationFrame(syncIndicator);
+    list.syncIndicator = syncIndicator;
     return list;
   }
 
@@ -420,6 +505,8 @@
     createSwitch,
     createSegmentedTabs,
     createToastController,
+    animateIconSwap,
+    prefersReducedMotion,
     bindDismissablePopover,
   };
 })();

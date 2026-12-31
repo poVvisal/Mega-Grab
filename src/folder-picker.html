@@ -1,0 +1,368 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <title>Mega Grab — Direct Save Folder</title>
+  <link rel="stylesheet" href="shared/tokens.css">
+  <style>
+    :root { color-scheme: light; }
+    :root[data-theme="dark"] { color-scheme: dark; }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    [hidden] { display: none !important; }
+
+    body {
+      margin: 0;
+      min-height: 100vh;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      background: var(--lgh-bg);
+      color: var(--lgh-ink);
+      font: 400 var(--lgh-text-sm)/1.5 var(--lgh-font-sans);
+      -webkit-font-smoothing: antialiased;
+    }
+
+    .card {
+      width: 100%;
+      max-width: 440px;
+      padding: 22px 24px;
+      border-radius: var(--lgh-radius-lg);
+      background: var(--lgh-surface);
+      border: 1px solid var(--lgh-border);
+      box-shadow: var(--lgh-shadow-md);
+      display: flex;
+      flex-direction: column;
+      gap: 14px;
+      opacity: 1;
+      transform: translateY(0) scale(1);
+      transition: opacity 200ms var(--lgh-ease), transform 200ms var(--lgh-ease);
+    }
+    @starting-style {
+      .card { opacity: 0; transform: translateY(8px) scale(0.98); }
+    }
+
+    .brand-head {
+      display: flex;
+      align-items: center;
+      gap: 11px;
+    }
+
+    .brand-logo {
+      width: 36px;
+      height: 36px;
+      border-radius: var(--lgh-radius-md);
+      flex-shrink: 0;
+      display: block;
+      outline: 1px solid oklch(0 0 0 / 0.1);
+      outline-offset: -1px;
+    }
+    :root[data-theme="dark"] .brand-logo {
+      outline-color: oklch(1 0 0 / 0.1);
+    }
+
+    .kicker {
+      font-size: 11px;
+      font-weight: 600;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--lgh-muted);
+    }
+
+    h1 {
+      margin: 0;
+      font-size: 18px;
+      font-weight: 600;
+      line-height: 1.25;
+      text-wrap: balance;
+      color: var(--lgh-ink);
+    }
+
+    .desc {
+      margin: 0;
+      color: var(--lgh-muted);
+      font-size: 13px;
+      text-wrap: pretty;
+    }
+
+    .status-box {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 10px 12px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
+      border: 1px solid var(--lgh-border);
+      font-size: 12.5px;
+      font-weight: 500;
+    }
+
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--lgh-dot);
+    }
+    .status-box[data-state="ok"] .status-dot { background: var(--lgh-success); }
+    .status-box[data-state="warn"] .status-dot { background: var(--lgh-warn); }
+    .status-box[data-state="err"] .status-dot { background: var(--lgh-danger); }
+
+    .actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    button {
+      appearance: none;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-md);
+      padding: 9px 14px;
+      font: 500 13px/1 var(--lgh-font-sans);
+      cursor: pointer;
+      transition:
+        background-color var(--lgh-dur-fast) ease,
+        border-color var(--lgh-dur-fast) ease,
+        opacity var(--lgh-dur-fast) ease,
+        transform var(--lgh-dur-press) var(--lgh-ease);
+    }
+    button:active:not(:disabled) { transform: scale(0.96); }
+
+    .btn-primary {
+      background: var(--lgh-accent);
+      border-color: var(--lgh-accent);
+      color: #ffffff;
+      flex: 1 1 auto;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .btn-primary:hover:not(:disabled) { background: var(--lgh-accent-hover); border-color: var(--lgh-accent-hover); }
+      .btn-secondary:hover:not(:disabled) { background: var(--lgh-surface-hover); }
+    }
+
+    .btn-secondary {
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-ink);
+    }
+
+    .note {
+      margin: 0;
+      font-size: 11.5px;
+      color: var(--lgh-muted);
+      text-wrap: pretty;
+    }
+
+    .recent-panel {
+      border-top: 1px solid var(--lgh-border);
+      padding-top: 12px;
+    }
+    .recent-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .recent-head-left {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+    .recent-title {
+      font: 600 12px/1.2 var(--lgh-font-sans);
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: var(--lgh-muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .recent-preview {
+      font: 500 11.5px/1.25 var(--lgh-font-mono);
+      color: var(--lgh-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .recent-panel[data-open="true"] .recent-preview {
+      display: none;
+    }
+    .recent-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+    .btn-ghost {
+      padding: 4px 8px;
+      font-size: 11.5px;
+      border-radius: var(--lgh-radius-sm);
+      background: transparent;
+      color: var(--lgh-muted);
+    }
+    .btn-icon {
+      width: 28px;
+      height: 28px;
+      padding: 0;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-ink);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+    .recent-body {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      margin-top: 0;
+      transition:
+        grid-template-rows var(--lgh-dur-spring) var(--lgh-ease),
+        margin-top var(--lgh-dur-spring) var(--lgh-ease),
+        opacity var(--lgh-dur-base) ease;
+    }
+    .recent-panel[data-open="true"] .recent-body {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      margin-top: 10px;
+    }
+    .recent-inner {
+      overflow: hidden;
+      min-height: 0;
+    }
+    .recent-list {
+      margin: 0;
+      padding: 0;
+      list-style: none;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      max-height: 210px;
+      overflow-y: auto;
+    }
+    .recent-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 8px 10px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
+      border: 1px solid var(--lgh-border);
+      color: var(--lgh-ink);
+      text-align: left;
+    }
+    .recent-glyph {
+      width: 26px;
+      height: 26px;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface);
+      border: 1px solid var(--lgh-border);
+      color: var(--lgh-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .recent-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+    .recent-name {
+      font: 600 12.5px/1.25 var(--lgh-font-sans);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .recent-path {
+      font: 500 11.5px/1.25 var(--lgh-font-mono);
+      color: var(--lgh-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .recent-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      font: 500 11px/1 var(--lgh-font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--lgh-muted);
+    }
+
+    @media (prefers-reduced-motion: reduce) {
+      .card {
+        transform: none !important;
+        transition: opacity 120ms ease !important;
+      }
+      button, .recent-body {
+        transition: none !important;
+      }
+    }
+  </style>
+  <script src="shared/ui-core.js"></script>
+  <script src="shared/fs-handle.js"></script>
+  <script src="folder-picker.js" defer></script>
+</head>
+<body>
+  <main class="card">
+    <div class="brand-head">
+      <img class="brand-logo" src="icons/icon48.png" alt="" width="36" height="36">
+      <div>
+        <div class="kicker">Mega Grab</div>
+        <h1 id="picker-title">Direct Save Folder</h1>
+      </div>
+    </div>
+
+    <p class="desc">
+      Pick a folder once so Mega Grab can write downloads directly into
+      <strong>video/</strong>, <strong>audio/</strong>, <strong>images/</strong>, and <strong>docs/</strong>
+      without triggering Chrome's "Save As" dialog.
+    </p>
+
+    <div id="status-box" class="status-box" data-state="neutral">
+      <span class="status-dot" aria-hidden="true"></span>
+      <span id="status-text">Checking folder status...</span>
+    </div>
+
+    <div class="actions">
+      <button id="btn-primary" class="btn-primary" type="button">Choose Folder</button>
+      <button id="btn-secondary" class="btn-secondary" type="button" hidden>Choose Different</button>
+      <button id="btn-clear" class="btn-secondary" type="button" hidden>Clear</button>
+    </div>
+
+    <div class="actions" style="margin-top:0;">
+      <button id="btn-pin" class="btn-secondary" type="button" hidden style="flex:1 1 auto;">Pin Tab</button>
+      <button id="btn-chrome-dl" class="btn-secondary" type="button" style="flex:1 1 auto;">Chrome Download Settings</button>
+    </div>
+
+    <p id="picker-note" class="note">
+      Keep this tab open (or pinned) while downloading — Chrome revokes folder write permission as soon as all extension tabs close. Or disable "Ask where to save each file before downloading" in Chrome Download Settings to save silently without this tab.
+    </p>
+
+    <section id="picker-recent-panel" class="recent-panel" data-open="false" hidden>
+      <div id="picker-recent-head" class="recent-head" role="button" tabindex="0" aria-expanded="false" aria-controls="picker-recent-body">
+        <div class="recent-head-left">
+          <span id="picker-recent-count" class="recent-title">Recent Downloads (0)</span>
+          <span id="picker-recent-preview" class="recent-preview"></span>
+        </div>
+        <div class="recent-actions">
+          <button id="picker-recent-clear" class="btn-ghost" type="button" title="Clear recent history">Clear</button>
+          <button id="picker-recent-toggle" class="btn-icon" type="button" aria-label="Expand recent downloads" aria-expanded="false"></button>
+        </div>
+      </div>
+      <div id="picker-recent-body" class="recent-body">
+        <div class="recent-inner">
+          <ul id="picker-recent-list" class="recent-list"></ul>
+        </div>
+      </div>
+    </section>
+  </main>
+</body>
+</html>

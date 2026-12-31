@@ -68,23 +68,18 @@
       return true;
     }
     if (ctrl.querySelector('input[type="checkbox"]:checked')) return true;
-    if (ctrl.querySelector('.icon-check, .icon-select, [class*="icon-check"], svg path, svg polyline')) {
-      return true;
+    const checkIcon = ctrl.querySelector('.icon-check, [class*="icon-check"]');
+    if (checkIcon) {
+      const style = getComputedStyle(checkIcon);
+      if (style.opacity !== "0" && style.visibility !== "hidden" && style.display !== "none") {
+        return true;
+      }
     }
     const inner = ctrl.querySelector('[class*="check"], .Checkbox-main, span, i');
     if (inner) {
       const style = getComputedStyle(inner);
       if (style.opacity !== "0" && style.visibility !== "hidden" && style.display !== "none") {
         if (inner.className && /\b(checked|selected|active)\b/i.test(String(inner.className))) return true;
-      }
-    }
-    // Check if the circle itself is filled with Telegram's active selection accent color
-    const ctrlStyle = getComputedStyle(ctrl);
-    const bg = ctrlStyle.backgroundColor || "";
-    if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent" && !/^rgba?\(\s*0\s*,\s*0\s*,\s*0\s*(?:,\s*0(?:\.\d+)?)?\)$/.test(bg)) {
-      const r = ctrl.getBoundingClientRect();
-      if (r.width >= 14 && r.width <= 36 && r.height >= 14 && r.height <= 36) {
-        return true;
       }
     }
     return false;
@@ -101,13 +96,15 @@
       if (msg) found.add(msg);
     }
 
-    // Strategy 2: Checked select-control indicators / checkmarks inside messages
-    for (const ctrl of document.querySelectorAll(
-      '.message-select-control, [class*="message-select-control"], [class*="select-control"], .Message input[type="checkbox"]:checked, [data-message-id] input[type="checkbox"]:checked'
-    )) {
-      if (ctrl.matches('input[type="checkbox"]:checked') || isSelectControlChecked(ctrl)) {
-        const msg = findMessageElement(ctrl);
-        if (msg) found.add(msg);
+    // Strategy 2: Checked select-control indicators (fallback only if Strategy 1 found none)
+    if (found.size === 0) {
+      for (const ctrl of document.querySelectorAll(
+        '.message-select-control, [class*="message-select-control"], [class*="select-control"], .Message input[type="checkbox"]:checked, [data-message-id] input[type="checkbox"]:checked'
+      )) {
+        if (ctrl.matches('input[type="checkbox"]:checked') || isSelectControlChecked(ctrl)) {
+          const msg = findMessageElement(ctrl);
+          if (msg) found.add(msg);
+        }
       }
     }
 
@@ -209,16 +206,21 @@
     const cancelBtn =
       document.querySelector('.MessageSelectToolbar button[aria-label="Cancel"]') ||
       document.querySelector('.MessageSelectToolbar .icon-close')?.closest("button") ||
-      document.querySelector('.MessageSelectToolbar button') ||
+      document.querySelector('.MessageSelectToolbar button:not(.tel-weba-inline-dl-btn)') ||
       document.querySelector('.SelectModeToolbar button[aria-label="Cancel"]') ||
       document.querySelector('.SelectModeToolbar .Button.round');
     if (cancelBtn) {
       cancelBtn.click();
-      await sleep(180);
     } else {
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
-      await sleep(180);
     }
+    for (let i = 0; i < 10; i++) {
+      await sleep(60);
+      if (getSelectedMessages().length === 0) return;
+    }
+    // Second fallback via Escape if toolbar button didn't exit selection mode
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    await sleep(160);
   };
 
   const closeWebAMediaViewer = async () => {
@@ -283,16 +285,164 @@
     return null;
   };
 
-  const triggerDocumentClick = async (msgEl) => {
-    const fileBtn =
-      msgEl.querySelector(".File .action-icon, .File .file-icon-container, .File, .Document") ||
-      msgEl.querySelector(".icon-download")?.closest("button, div");
-    if (fileBtn) {
-      fileBtn.click();
-      await sleep(250);
-      return true;
-    }
-    return false;
+  const getDocumentFileName = (msgEl, fallbackId) => {
+    const titleEl = msgEl?.querySelector?.(
+      ".File .file-title, .File .title, .Document .file-title, .file-subtitle, [class*='file-title']"
+    );
+    const raw = (titleEl?.textContent || "").trim();
+    if (raw) return raw;
+    return `telegram_file_${fallbackId || Date.now()}.bin`;
+  };
+
+  const downloadDocumentFromBubble = (msgEl, itemId) => {
+    const initialName = getDocumentFileName(msgEl, itemId);
+    const enqueueCustom = bridge.enqueueCustomTask;
+    if (typeof enqueueCustom !== "function") return null;
+
+    return enqueueCustom({
+      key: `weba-doc:${itemId || initialName}`,
+      fileName: initialName,
+      executor: ({ signal, setFileName }) =>
+        new Promise((resolve, reject) => {
+          if (signal?.aborted) {
+            reject(new DOMException("Cancelled", "AbortError"));
+            return;
+          }
+
+          // Check if Telegram already rendered a direct blob link on this bubble
+          const existingLink = msgEl.querySelector('a[download][href^="blob:"], .File a[href^="blob:"]');
+          if (existingLink?.href) {
+            const name = existingLink.getAttribute("download") || initialName;
+            if (name) setFileName?.(name);
+            fetch(existingLink.href, { signal })
+              .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
+              .then((blob) => resolve({ blob, fileName: name }))
+              .catch(reject);
+            return;
+          }
+
+          let settled = false;
+          const origClick = HTMLAnchorElement.prototype.click;
+          const origDispatch = HTMLAnchorElement.prototype.dispatchEvent;
+
+          const cleanup = () => {
+            if (HTMLAnchorElement.prototype.click === hookedClick) {
+              HTMLAnchorElement.prototype.click = origClick;
+            }
+            if (HTMLAnchorElement.prototype.dispatchEvent === hookedDispatch) {
+              HTMLAnchorElement.prototype.dispatchEvent = origDispatch;
+            }
+            clearTimeout(timeoutId);
+            signal?.removeEventListener?.("abort", onAbort);
+          };
+
+          const finishErr = (err) => {
+            if (settled) return;
+            settled = true;
+            cleanup();
+            reject(err);
+          };
+
+          const onAbort = () => finishErr(new DOMException("Cancelled", "AbortError"));
+          signal?.addEventListener?.("abort", onAbort, { once: true });
+
+          const tryInterceptAnchor = (anchorEl) => {
+            try {
+              const href = typeof anchorEl?.href === "string" ? anchorEl.href : "";
+              const dlAttr = anchorEl?.getAttribute?.("download");
+              // Only intercept Telegram's own blob document save, never Mega Grab's fallback anchors
+              if (
+                !settled &&
+                href.startsWith("blob:") &&
+                !anchorEl.dataset?.lghInternal &&
+                (dlAttr !== null || anchorEl.download)
+              ) {
+                const realName = (dlAttr || anchorEl.download || initialName).trim() || initialName;
+                settled = true;
+                cleanup();
+                if (realName) setFileName?.(realName);
+                fetch(href, { signal })
+                  .then((r) => (r.ok ? r.blob() : Promise.reject(new Error(`HTTP ${r.status}`))))
+                  .then((blob) => resolve({ blob, fileName: realName }))
+                  .catch(reject);
+                return true;
+              }
+            } catch {
+              // Fall through to native click
+            }
+            return false;
+          };
+
+          const hookedClick = function (...args) {
+            if (tryInterceptAnchor(this)) return;
+            return origClick.apply(this, args);
+          };
+
+          const hookedDispatch = function (ev, ...rest) {
+            if (ev?.type === "click" && tryInterceptAnchor(this)) return false;
+            return origDispatch.call(this, ev, ...rest);
+          };
+
+          const timeoutId = setTimeout(() => {
+            finishErr(new Error("Timed out waiting for Telegram to fetch document"));
+          }, 120000);
+
+          HTMLAnchorElement.prototype.click = hookedClick;
+          HTMLAnchorElement.prototype.dispatchEvent = hookedDispatch;
+
+          const findFileClickTarget = () =>
+            msgEl.querySelector(".File .action-icon") ||
+            msgEl.querySelector(".File .file-icon-container") ||
+            msgEl.querySelector(".File button") ||
+            msgEl.querySelector(".Document button") ||
+            msgEl.querySelector(".icon-download")?.closest("button, [role='button'], div") ||
+            msgEl.querySelector(".File.interactive") ||
+            msgEl.querySelector(".File, .Document");
+
+          const fileBtn = findFileClickTarget();
+          if (!fileBtn) {
+            finishErr(new Error("Could not find document download button"));
+            return;
+          }
+
+          let retriedAfterCache = false;
+          const hadDownloadIcon = Boolean(msgEl.querySelector(".icon-download"));
+          const cacheObserver = new MutationObserver(() => {
+            if (settled || retriedAfterCache) return;
+            // If Telegram finished caching the file (download/spinner icons gone) without auto-saving,
+            // click once more to trigger its blob anchor download.
+            const stillDownloading = Boolean(
+              msgEl.querySelector(".icon-download, .ProgressSpinner, [class*='ProgressSpinner']")
+            );
+            if (hadDownloadIcon && !stillDownloading) {
+              retriedAfterCache = true;
+              setTimeout(() => {
+                if (settled) return;
+                const nextBtn = findFileClickTarget();
+                if (nextBtn) nextBtn.click();
+              }, 450);
+            }
+          });
+          cacheObserver.observe(msgEl, { childList: true, subtree: true, attributes: true });
+
+          const prevCleanup = cleanup;
+          const fullCleanup = () => {
+            cacheObserver.disconnect();
+            prevCleanup();
+          };
+          // Ensure abort/timeout/intercept also disconnect cacheObserver
+          signal?.addEventListener?.("abort", () => cacheObserver.disconnect(), { once: true });
+
+          fileBtn.scrollIntoView({ block: "center", behavior: "instant" });
+          fileBtn.click();
+
+          // Clean up observer when promise settles
+          const origResolve = resolve;
+          resolve = (val) => { fullCleanup(); origResolve(val); };
+          const origReject = reject;
+          reject = (err) => { fullCleanup(); origReject(err); };
+        }),
+    });
   };
 
   const downloadWebAMessages = async (rawElements) => {
@@ -313,9 +463,14 @@
         id: getMessageId(el),
         expectVideo: isVideoMessage(el),
       }));
-      const needViewerFallback = targetItems.some((t) => !getDirectMediaFromBubble(t.el));
+      // Exit selection mode if any item needs MediaViewer OR document click
+      // (clicking .File while in selection mode only toggles the checkbox!)
+      const needExitSelection = targetItems.some((t) => {
+        const direct = getDirectMediaFromBubble(t.el);
+        return !direct || direct.kind === "document-click";
+      });
 
-      if (needViewerFallback && getSelectedMessages().length > 0) {
+      if (needExitSelection && getSelectedMessages().length > 0) {
         await exitSelectionModeIfNeeded();
       }
 
@@ -338,15 +493,18 @@
           } else if (direct.kind === "image") {
             bridge.tel_download_image?.(direct.url, { batch: true });
           } else if (direct.kind === "file-link") {
-            try {
-              const res = await fetch(direct.url);
-              if (res.ok) {
-                const blob = await res.blob();
-                await bridge.saveMediaBlob?.(blob, direct.fileName || `telegram_${item.id || Date.now()}.bin`, "docs");
-              }
-            } catch {}
+            const fileName = direct.fileName || getDocumentFileName(msgEl, item.id);
+            bridge.enqueueCustomTask?.({
+              key: `weba-link:${item.id || fileName}`,
+              fileName,
+              executor: async ({ signal }) => {
+                const res = await fetch(direct.url, { signal });
+                if (!res.ok) throw new Error(`HTTP ${res.status}`);
+                return { blob: await res.blob(), fileName };
+              },
+            });
           } else if (direct.kind === "document-click") {
-            await triggerDocumentClick(msgEl);
+            await downloadDocumentFromBubble(msgEl, item.id);
           }
           await sleep(180);
           continue;

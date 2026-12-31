@@ -22,6 +22,8 @@
     createSwitch,
     createSegmentedTabs,
     createToastController,
+    animateIconSwap,
+    prefersReducedMotion,
   } = UI;
 
   function loadSavedVariants() {
@@ -45,13 +47,18 @@
     } catch {}
   }
 
-  const setTheme = (t) => {
+  const setTheme = (t, { animate = false } = {}) => {
     const resolved = isValidTheme(t) ? t : "light";
     root.dataset.theme = resolved;
     const btn = document.getElementById("theme-toggle");
     if (btn) {
       const next = resolved === "dark" ? "light" : "dark";
-      btn.innerHTML = lucideIcon(resolved === "dark" ? "sun" : "moon", 16, 1.9);
+      const iconMarkup = lucideIcon(resolved === "dark" ? "sun" : "moon", 16, 1.9);
+      if (animate && typeof animateIconSwap === "function") {
+        animateIconSwap(btn, iconMarkup, { animate: true });
+      } else {
+        btn.innerHTML = iconMarkup;
+      }
       btn.title = `Switch to ${next} mode`;
       btn.setAttribute("aria-label", `Switch to ${next} mode`);
       btn.setAttribute("aria-pressed", String(resolved === "dark"));
@@ -75,10 +82,18 @@
     baseDomain: "",
     enabled: false,
     allowedDomains: [],
-    settings: { prefetchEnabled: true, remuxMp4: true, downloadSubtitles: true, organizeFolders: true },
+    settings: { prefetchEnabled: true, remuxMp4: true, downloadSubtitles: true, organizeFolders: true, autoSave: true },
     streams: [],
     tasks: [],
+    recentDownloads: [],
   };
+
+  let recentExpanded = false;
+  let sitesExpanded = false;
+  try {
+    recentExpanded = localStorage.getItem("lgh_sec_recent") === "1";
+    sitesExpanded = localStorage.getItem("lgh_sec_sites") === "1";
+  } catch {}
 
   let settingsViewOpen = false;
   let activeCategoryFilter = "all";
@@ -89,6 +104,7 @@
   let remuxSwitch = null;
   let subtitlesSwitch = null;
   let organizeFoldersSwitch = null;
+  let autoSaveSwitch = null;
   const subOverrides = new Map();
 
   const metricsTracker = createTaskMetricsTracker();
@@ -502,12 +518,14 @@
         list.appendChild(gLabel);
       }
 
+      let cardIndex = 0;
       for (const s of group.items) {
         const cat = getStreamCategory(s);
         const isCompact = cat !== "video";
 
         const card = document.createElement("div");
         card.className = `card surface${isCompact ? " is-compact" : ""}`;
+        card.style.setProperty("--lgh-stagger", String(Math.min(cardIndex++, 4)));
 
         const glyph = document.createElement("div");
         glyph.className = "media-glyph";
@@ -690,9 +708,113 @@
     }
   }
 
+  function syncCollapsibleSection(panelId, headId, toggleBtnId, expanded, { animate = false, label = "section" } = {}) {
+    const panel = document.getElementById(panelId);
+    const head = document.getElementById(headId);
+    const btn = document.getElementById(toggleBtnId);
+    if (!panel || !btn) return;
+    panel.dataset.open = expanded ? "true" : "false";
+    head?.setAttribute("aria-expanded", String(expanded));
+    btn.setAttribute("aria-expanded", String(expanded));
+    btn.setAttribute("aria-label", `${expanded ? "Collapse" : "Expand"} ${label}`);
+    btn.title = expanded ? `Compact ${label}` : `Expand ${label}`;
+    const iconName = expanded ? "chevronsDownUp" : "chevronsUpDown";
+    animateIconSwap?.(btn, lucideIcon(iconName, 14, 2), { animate });
+  }
+
+  function renderRecentDownloads() {
+    const section = document.getElementById("recent-section");
+    const countEl = document.getElementById("recent-count");
+    const previewEl = document.getElementById("recent-preview");
+    const listEl = document.getElementById("recent-list");
+    if (!section || !listEl) return;
+
+    const items = Array.isArray(popupState.recentDownloads) ? popupState.recentDownloads : [];
+    if (items.length === 0) {
+      section.hidden = true;
+      return;
+    }
+
+    section.hidden = false;
+    countEl.textContent = `Recent Downloads (${items.length})`;
+    const latest = items[0];
+    previewEl.textContent = latest?.path || latest?.fileName || "";
+    previewEl.title = latest?.path || latest?.fileName || "";
+
+    listEl.replaceChildren();
+    for (const item of items) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "recent-row";
+      btn.title = item.downloadId
+        ? `Show in folder: ${item.path}`
+        : `Click to copy path: ${item.path}`;
+
+      const glyph = document.createElement("span");
+      glyph.className = "recent-glyph";
+      const iconName =
+        item.folder === "video"
+          ? "film"
+          : item.folder === "audio"
+            ? "music"
+            : item.folder === "images"
+              ? "image"
+              : "fileText";
+      glyph.innerHTML = lucideIcon(iconName, 14, 2);
+
+      const copy = document.createElement("span");
+      copy.className = "recent-copy";
+      const nameEl = document.createElement("span");
+      nameEl.className = "recent-name";
+      nameEl.textContent = item.fileName || "download";
+      const pathEl = document.createElement("span");
+      pathEl.className = "recent-path";
+      pathEl.textContent = item.path || item.fileName || "";
+      copy.append(nameEl, pathEl);
+
+      const meta = document.createElement("span");
+      meta.className = "recent-meta";
+      if (item.size > 0) {
+        const sizeSpan = document.createElement("span");
+        sizeSpan.textContent = formatBytes(item.size);
+        meta.appendChild(sizeSpan);
+      }
+      const actionIcon = document.createElement("span");
+      actionIcon.innerHTML = lucideIcon(item.downloadId ? "folderOpen" : "copy", 12, 2);
+      meta.appendChild(actionIcon);
+
+      btn.addEventListener("click", async () => {
+        if (typeof item.downloadId === "number") {
+          const res = await api.runtime.sendMessage({
+            type: "lgh:show-download",
+            downloadId: item.downloadId,
+          }).catch(() => null);
+          if (res?.ok) return;
+        }
+        try {
+          await navigator.clipboard.writeText(item.path || item.fileName || "");
+          showToast(`Copied: ${item.path || item.fileName}`);
+        } catch {
+          showToast(item.path || item.fileName);
+        }
+      });
+
+      btn.append(glyph, copy, meta);
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    }
+  }
+
   function renderAllowedSites() {
     const domains = popupState.allowedDomains || [];
     document.getElementById("sites-count").textContent = `Allowed Sites (${domains.length})`;
+    const preview = document.getElementById("sites-preview");
+    if (preview) {
+      preview.textContent = domains.length === 0
+        ? "No sites enabled yet"
+        : domains.slice(0, 2).map((d) => `*.${d}`).join(", ") + (domains.length > 2 ? ` +${domains.length - 2}` : "");
+    }
     document.getElementById("sites-empty").hidden = domains.length > 0;
 
     const list = document.getElementById("sites-list");
@@ -711,15 +833,22 @@
       rm.className = "site-remove";
       rm.title = `Remove ${domain}`;
       rm.setAttribute("aria-label", `Remove ${domain}`);
-      rm.innerHTML = lucideIcon("trash2", 14, 1.9);
+      rm.innerHTML = lucideIcon("x", 12, 2.1);
       rm.addEventListener("click", async () => {
         const isCurrent = popupState.baseDomain === domain;
-        const res = await api.runtime.sendMessage({
-          type: "lgh:popup-set-domain",
-          domain,
-          enabled: false,
-          reloadTabId: isCurrent ? popupState.tabId : -1,
-        });
+        li.classList.add("is-exiting");
+        const exitWait = prefersReducedMotion?.()
+          ? Promise.resolve()
+          : new Promise((r) => setTimeout(r, 130));
+        const [res] = await Promise.all([
+          api.runtime.sendMessage({
+            type: "lgh:popup-set-domain",
+            domain,
+            enabled: false,
+            reloadTabId: isCurrent ? popupState.tabId : -1,
+          }),
+          exitWait,
+        ]);
         if (res?.ok) {
           popupState.allowedDomains = res.allowedDomains;
           if (isCurrent) {
@@ -790,15 +919,25 @@
     section.hidden = true;
   }
 
-  function renderViews() {
+  function renderViews({ animate = false } = {}) {
     const mainView = document.getElementById("main-view");
     const settingsView = document.getElementById("settings-view");
     const settingsBtn = document.getElementById("settings-toggle");
+
+    mainView.classList.remove("is-entering-left", "is-entering-right");
+    settingsView.classList.remove("is-entering-left", "is-entering-right");
 
     mainView.hidden = settingsViewOpen;
     settingsView.hidden = !settingsViewOpen;
     settingsBtn.classList.toggle("is-active", settingsViewOpen);
     settingsBtn.setAttribute("aria-expanded", String(settingsViewOpen));
+
+    if (animate && !prefersReducedMotion?.()) {
+      const target = settingsViewOpen ? settingsView : mainView;
+      const cls = settingsViewOpen ? "is-entering-right" : "is-entering-left";
+      void target.offsetWidth;
+      target.classList.add(cls);
+    }
   }
 
   function renderAll() {
@@ -831,10 +970,72 @@
     remuxSwitch?.setChecked(popupState.settings?.remuxMp4 !== false);
     subtitlesSwitch?.setChecked(popupState.settings?.downloadSubtitles !== false);
     organizeFoldersSwitch?.setChecked(popupState.settings?.organizeFolders !== false);
+    autoSaveSwitch?.setChecked(popupState.settings?.autoSave !== false);
 
     renderTasks();
     renderStreams(true);
+    renderRecentDownloads();
     renderAllowedSites();
+    renderDirectFolderCard();
+  }
+
+  async function renderDirectFolderCard() {
+    const collapseEl = document.getElementById("direct-folder-collapse");
+    const card = document.getElementById("direct-folder-card");
+    const iconEl = document.getElementById("direct-folder-icon");
+    const statusEl = document.getElementById("direct-folder-status");
+    const statusText = document.getElementById("direct-folder-status-text");
+    const hintEl = document.getElementById("direct-folder-hint");
+    const actionBtn = document.getElementById("direct-folder-action");
+    const clearBtn = document.getElementById("direct-folder-clear");
+    if (!collapseEl || !card || !globalThis.__LGH_FS__) return;
+
+    const status = await globalThis.__LGH_FS__.getDirHandleStatus();
+    if (!status.supported) {
+      collapseEl.hidden = true;
+      return;
+    }
+
+    collapseEl.hidden = false;
+    const autoSaveOn = popupState.settings?.autoSave !== false;
+    collapseEl.dataset.open = autoSaveOn ? "true" : "false";
+
+    if (clearBtn) {
+      clearBtn.innerHTML = `${lucideIcon("trash2", 13, 2)}<span>Clear</span>`;
+    }
+
+    const prevState = card.dataset.state || "";
+    if (status.hasHandle && status.granted) {
+      card.dataset.state = "ok";
+      statusEl.dataset.state = "ok";
+      if (iconEl) animateIconSwap?.(iconEl, lucideIcon("folderCheck", 15, 2), { animate: prevState !== "" && prevState !== "ok" });
+      statusText.textContent = `Connected: ${status.name}`;
+      hintEl.textContent = "Writes directly into video/, audio/, images/, and docs/ with zero Save As prompts.";
+      actionBtn.innerHTML = `${lucideIcon("folderOpen", 14, 2)}<span>Change Folder</span>`;
+      actionBtn.dataset.variant = "secondary";
+      actionBtn.dataset.mode = "pick";
+      clearBtn.hidden = false;
+    } else if (status.hasHandle && !status.granted) {
+      card.dataset.state = "warn";
+      statusEl.dataset.state = "warn";
+      if (iconEl) animateIconSwap?.(iconEl, lucideIcon("alertCircle", 15, 2), { animate: prevState !== "" && prevState !== "warn" });
+      statusText.textContent = `Reconnect: ${status.name}`;
+      hintEl.textContent = "Click once to re-enable zero-prompt direct folder saves.";
+      actionBtn.innerHTML = `${lucideIcon("folderOpen", 14, 2)}<span>Reconnect Folder</span>`;
+      actionBtn.dataset.variant = "primary";
+      actionBtn.dataset.mode = "reconnect";
+      clearBtn.hidden = false;
+    } else {
+      card.dataset.state = "neutral";
+      statusEl.dataset.state = "neutral";
+      if (iconEl) animateIconSwap?.(iconEl, lucideIcon("folder", 15, 2), { animate: prevState !== "" && prevState !== "neutral" });
+      statusText.textContent = "Chrome Downloads";
+      hintEl.textContent = "Pick a folder once to bypass Chrome's \"Ask where to save\" dialog completely.";
+      actionBtn.innerHTML = `${lucideIcon("folderOpen", 14, 2)}<span>Choose Folder</span>`;
+      actionBtn.dataset.variant = "primary";
+      actionBtn.dataset.mode = "pick";
+      clearBtn.hidden = true;
+    }
   }
 
   document.addEventListener("DOMContentLoaded", async () => {
@@ -854,11 +1055,13 @@
         remuxMp4: remuxSwitch.getChecked(),
         downloadSubtitles: subtitlesSwitch.getChecked(),
         organizeFolders: organizeFoldersSwitch.getChecked(),
+        autoSave: autoSaveSwitch.getChecked(),
       };
       if (settings.downloadSubtitles !== prevSub) {
         subOverrides.clear();
       }
       popupState.settings = settings;
+      renderDirectFolderCard();
       await api.runtime.sendMessage({
         type: "lgh:popup-set-settings",
         settings,
@@ -891,25 +1094,45 @@
     organizeFoldersSwitch = createSwitch({
       id: "opt-organize-folders",
       label: "Sort into mega-grab/ folders",
-      description: "Organize saves into mega-grab/video, audio, and docs",
+      description: "Organize saves into mega-grab/video, audio, images, and docs",
       checked: true,
       onChange: updateSettings,
     });
-    switchesHost.append(prefetchSwitch.el, remuxSwitch.el, subtitlesSwitch.el, organizeFoldersSwitch.el);
+    autoSaveSwitch = createSwitch({
+      id: "opt-auto-save",
+      label: "Auto-save without prompt",
+      description: "Drop files directly into folders without Save As dialog",
+      checked: true,
+      onChange: updateSettings,
+    });
+    switchesHost.append(prefetchSwitch.el, remuxSwitch.el, subtitlesSwitch.el, organizeFoldersSwitch.el, autoSaveSwitch.el);
+
+    document.getElementById("direct-folder-action")?.addEventListener("click", (ev) => {
+      const mode = ev.currentTarget?.dataset?.mode || "pick";
+      const url = api.runtime.getURL(`folder-picker.html?mode=${encodeURIComponent(mode)}`);
+      api.tabs.create({ url });
+      window.close();
+    });
+
+    document.getElementById("direct-folder-clear")?.addEventListener("click", async () => {
+      await globalThis.__LGH_FS__?.clearSavedDirHandle?.();
+      await renderDirectFolderCard();
+      showToast("Direct Save Folder cleared");
+    });
 
     document.getElementById("theme-toggle").addEventListener("click", () => {
       const next = root.dataset.theme === "dark" ? "light" : "dark";
-      setTheme(next);
+      setTheme(next, { animate: true });
       persistTheme(next);
     });
 
     settingsBtn.addEventListener("click", () => {
       settingsViewOpen = !settingsViewOpen;
-      renderViews();
+      renderViews({ animate: true });
     });
     backBtn.addEventListener("click", () => {
       settingsViewOpen = false;
-      renderViews();
+      renderViews({ animate: true });
       settingsBtn.focus();
     });
 
@@ -919,6 +1142,58 @@
         settingsViewOpen = false;
         renderViews();
         settingsBtn.focus();
+      }
+    });
+
+    syncCollapsibleSection("recent-panel", "recent-head", "recent-toggle", recentExpanded, { animate: false, label: "recent downloads" });
+    syncCollapsibleSection("sites-panel", "sites-head", "sites-toggle", sitesExpanded, { animate: false, label: "allowed sites" });
+
+    const toggleRecent = () => {
+      recentExpanded = !recentExpanded;
+      try { localStorage.setItem("lgh_sec_recent", recentExpanded ? "1" : "0"); } catch {}
+      syncCollapsibleSection("recent-panel", "recent-head", "recent-toggle", recentExpanded, { animate: true, label: "recent downloads" });
+    };
+    const toggleSites = () => {
+      sitesExpanded = !sitesExpanded;
+      try { localStorage.setItem("lgh_sec_sites", sitesExpanded ? "1" : "0"); } catch {}
+      syncCollapsibleSection("sites-panel", "sites-head", "sites-toggle", sitesExpanded, { animate: true, label: "allowed sites" });
+    };
+
+    document.getElementById("recent-head")?.addEventListener("click", (e) => {
+      if (e.target?.closest?.("#recent-clear")) return;
+      toggleRecent();
+    });
+    document.getElementById("recent-head")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleRecent();
+      }
+    });
+    document.getElementById("recent-clear")?.addEventListener("click", async (e) => {
+      e.stopPropagation();
+      await api.runtime.sendMessage({ type: "lgh:clear-recent-downloads" }).catch(() => {});
+      popupState.recentDownloads = [];
+      renderRecentDownloads();
+      showToast("Recent downloads cleared");
+    });
+
+    document.getElementById("sites-head")?.addEventListener("click", () => {
+      toggleSites();
+    });
+    document.getElementById("sites-head")?.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        toggleSites();
+      }
+    });
+
+    api.storage?.onChanged?.addListener((changes, areaName) => {
+      if (areaName !== "local") return;
+      if (changes?.lgh_recent_downloads) {
+        popupState.recentDownloads = Array.isArray(changes.lgh_recent_downloads.newValue)
+          ? changes.lgh_recent_downloads.newValue
+          : [];
+        renderRecentDownloads();
       }
     });
 

@@ -54,6 +54,7 @@
   let runtimeSettings = {
     prefetchEnabled: true,
     remuxMp4: true,
+    autoSave: true,
   };
 
   let vidSettings;
@@ -149,19 +150,23 @@
   // PRESERVED QUIRK 1: IMA / GOOGLESYNDICATION SCRIPT GUARD
   // =========================================================================
 
-  win.Node.prototype.appendChild = function (node) {
-    if (
-      frameAllowed &&
-      node &&
-      node.tagName === "SCRIPT" &&
-      typeof node.src === "string" &&
-      (node.src.includes("pagead2.googlesyndication.com") || node.src.includes("googima.js"))
-    ) {
-      node.onerror = null;
-      log("Script intercepted:", node.src);
-    }
-    return originalAppendChild.call(this, node);
-  };
+  const SKIP_HOST_PATCHES = /(?:^|\.)(?:telegram\.org|google\.com)$/i.test(location.hostname || "");
+
+  if (!SKIP_HOST_PATCHES) {
+    win.Node.prototype.appendChild = function (node) {
+      if (
+        frameAllowed &&
+        node &&
+        node.tagName === "SCRIPT" &&
+        typeof node.src === "string" &&
+        (node.src.includes("pagead2.googlesyndication.com") || node.src.includes("googima.js"))
+      ) {
+        node.onerror = null;
+        log("Script intercepted:", node.src);
+      }
+      return originalAppendChild.call(this, node);
+    };
+  }
 
   // =========================================================================
   // PRESERVED QUIRK 2: IFRAME DETECT & JW PLAYER ERROR AUTO-RELOAD
@@ -240,8 +245,13 @@
     return Boolean(UTILS && typeof url === "string" && url.startsWith(UTILS.SYNTHETIC_ORIGIN));
   }
 
+  function hasTemplatePlaceholder(url) {
+    return /\$\{[^}]+\}|\$%7B[^%]+%7D/i.test(url);
+  }
+
   function filterAndNormalizeUrl(url) {
     if (!url || typeof url !== "string") return null;
+    if (hasTemplatePlaceholder(url)) return null;
     if (isSyntheticUrl(url)) return { action: "pass", url };
     if (!UTILS) return { action: "pass", url };
     const result = UTILS.applyCaptureRules(url, compiledCaptureRules);
@@ -1421,7 +1431,7 @@
       estimateHlsStreamSize(stream, singleVariant, media);
       broadcastStream(stream);
     } catch (err) {
-      error("Failed to parse playlist:", url, err);
+      log("Skipped playlist:", url, err?.message || err);
     }
   }
 
@@ -2927,7 +2937,7 @@
     } catch {}
   }
 
-  if (OriginalWorker) {
+  if (OriginalWorker && !SKIP_HOST_PATCHES) {
     try {
       const WrappedWorker = function (scriptUrl, options) {
         if (frameAllowed && (!options || options.type !== "module")) {
@@ -3343,10 +3353,15 @@
   }
 
   const pendingRouteAcks = new Map();
+  const pendingBlobSaves = new Map();
+  const SAVE_CHUNK_BYTES = 2 * 1024 * 1024;
 
   function inferEngineFolder(folderHint, fileName = "", mime = "") {
-    if (folderHint === "video" || folderHint === "audio" || folderHint === "docs") {
+    if (folderHint === "video" || folderHint === "audio" || folderHint === "images" || folderHint === "docs") {
       return folderHint;
+    }
+    if (folderHint === "image" || folderHint === "photo") {
+      return "images";
     }
     const lowerName = String(fileName || "").toLowerCase();
     const lowerMime = String(mime || "").toLowerCase();
@@ -3355,6 +3370,9 @@
     }
     if (/\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName) || lowerMime.startsWith("audio/")) {
       return "audio";
+    }
+    if (/\.(?:jpe?g|png|webp|gif|avif|heic|heif|bmp|svg|ico|tiff?)$/.test(lowerName) || lowerMime.startsWith("image/")) {
+      return "images";
     }
     return "docs";
   }
@@ -3375,6 +3393,91 @@
     });
   }
 
+  async function saveBlobViaExtension(blob, fileName, folder) {
+    const saveId = `esv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    let resolveReady;
+    let resolveDone;
+    let ackResolver = null;
+    let doneResolved = false;
+
+    const readyPromise = new Promise((r) => { resolveReady = r; });
+    const donePromise = new Promise((r) => { resolveDone = r; });
+
+    const finishDone = (ok) => {
+      if (doneResolved) return;
+      doneResolved = true;
+      resolveReady(false);
+      if (ackResolver) {
+        const fn = ackResolver;
+        ackResolver = null;
+        fn(false);
+      }
+      resolveDone(Boolean(ok));
+    };
+
+    pendingBlobSaves.set(saveId, {
+      onReady: (ok) => resolveReady(Boolean(ok)),
+      onAck: () => {
+        if (ackResolver) {
+          const fn = ackResolver;
+          ackResolver = null;
+          fn(true);
+        }
+      },
+      onDone: (ok) => finishDone(ok),
+    });
+
+    try {
+      postToBridge("save-blob-start", {
+        saveId,
+        fileName,
+        folder,
+        mime: blob?.type || "application/octet-stream",
+      });
+
+      const readyTimer = setTimeout(() => resolveReady(false), 3000);
+      const isReady = await readyPromise;
+      clearTimeout(readyTimer);
+      if (!isReady || doneResolved) return false;
+
+      const totalSize = blob?.size || 0;
+      for (let offset = 0, seq = 0; offset < totalSize; offset += SAVE_CHUNK_BYTES, seq++) {
+        if (doneResolved) return false;
+        const buf = await blob.slice(offset, Math.min(totalSize, offset + SAVE_CHUNK_BYTES)).arrayBuffer();
+        const ackPromise = new Promise((r) => { ackResolver = r; });
+        const ackTimer = setTimeout(() => {
+          if (ackResolver) {
+            const fn = ackResolver;
+            ackResolver = null;
+            fn(false);
+          }
+        }, 15000);
+        window.postMessage(
+          {
+            __lghChannel: CH_TO_ISOLATED,
+            type: "save-blob-chunk",
+            detail: { saveId, seq, buffer: buf },
+          },
+          "*",
+          [buf]
+        );
+        const acked = await ackPromise;
+        clearTimeout(ackTimer);
+        if (!acked || doneResolved) return false;
+      }
+
+      postToBridge("save-blob-end", { saveId });
+      const doneTimer = setTimeout(() => finishDone(false), 15000);
+      const ok = await donePromise;
+      clearTimeout(doneTimer);
+      return Boolean(ok);
+    } catch {
+      return false;
+    } finally {
+      pendingBlobSaves.delete(saveId);
+    }
+  }
+
   function flushSaveBlobQueue() {
     if (!saveBlobQueue.length) {
       saveBlobTimer = null;
@@ -3391,16 +3494,23 @@
     lastSaveClickAt = Date.now();
     (async () => {
       try {
-        const blobUrl = URL.createObjectURL(blob);
         const resolvedFolder = inferEngineFolder(folder, fileName, blob?.type);
-        await registerDownloadRoute(blobUrl, fileName, resolvedFolder);
-        const a = document.createElement("a");
-        a.href = blobUrl;
-        a.download = fileName;
-        (document.body || document.documentElement).appendChild(a);
-        a.click();
-        a.remove();
-        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        const savedSilently =
+          runtimeSettings.autoSave !== false
+            ? await saveBlobViaExtension(blob, fileName, resolvedFolder)
+            : false;
+
+        if (!savedSilently) {
+          const blobUrl = URL.createObjectURL(blob);
+          await registerDownloadRoute(blobUrl, fileName, resolvedFolder);
+          const a = document.createElement("a");
+          a.href = blobUrl;
+          a.download = fileName;
+          (document.body || document.documentElement).appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        }
         resolve();
       } catch (err) {
         reject(err);
@@ -4019,6 +4129,7 @@
         runtimeSettings = {
           prefetchEnabled: detail.settings.prefetchEnabled !== false,
           remuxMp4: detail.settings.remuxMp4 !== false,
+          autoSave: detail.settings.autoSave !== false,
         };
       }
       if (!frameAllowed) {
@@ -4042,6 +4153,7 @@
       runtimeSettings = {
         prefetchEnabled: detail.settings?.prefetchEnabled !== false,
         remuxMp4: detail.settings?.remuxMp4 !== false,
+        autoSave: detail.settings?.autoSave !== false,
       };
       if (!runtimeSettings.prefetchEnabled) {
         clearPrefetchQueue();
@@ -4059,6 +4171,21 @@
 
     if (type === "download-route-ack") {
       pendingRouteAcks.get(detail.routeId)?.done();
+      return;
+    }
+
+    if (type === "save-blob-ready") {
+      pendingBlobSaves.get(detail.saveId)?.onReady(detail.ok);
+      return;
+    }
+
+    if (type === "save-blob-chunk-ack") {
+      pendingBlobSaves.get(detail.saveId)?.onAck(detail.seq);
+      return;
+    }
+
+    if (type === "save-blob-done") {
+      pendingBlobSaves.get(detail.saveId)?.onDone(detail.ok);
       return;
     }
 
@@ -4147,14 +4274,8 @@
         canvas.getContext("2d")?.drawImage(video, 0, 0, w, h);
         canvas.toBlob((blob) => {
           if (!blob) return;
-          const url = URL.createObjectURL(blob);
-          const a = document.createElement("a");
-          a.href = url;
-          a.download = `${(document.title || "screenshot").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80)}.png`;
-          document.body.appendChild(a);
-          a.click();
-          a.remove();
-          setTimeout(() => URL.revokeObjectURL(url), 5000);
+          const shotName = `${(document.title || "screenshot").replace(/[\\/:*?"<>|]+/g, "_").slice(0, 80)}.png`;
+          saveMediaBlob(blob, shotName, "images").catch(() => {});
         }, "image/png");
       } catch {}
       return;

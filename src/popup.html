@@ -51,6 +51,25 @@
       justify-content: space-between;
       gap: 10px;
     }
+    .brand-row {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      flex: 1;
+    }
+    .brand-logo {
+      width: 30px;
+      height: 30px;
+      border-radius: var(--lgh-radius-md);
+      flex-shrink: 0;
+      display: block;
+      outline: 1px solid oklch(0 0 0 / 0.1);
+      outline-offset: -1px;
+    }
+    :root[data-theme="dark"] .brand-logo {
+      outline-color: oklch(1 0 0 / 0.1);
+    }
     .brand-stack {
       display: flex;
       flex-direction: column;
@@ -62,6 +81,7 @@
       margin: 0;
       font: 650 var(--lgh-text-md)/1.2 var(--lgh-font-sans);
       letter-spacing: -0.015em;
+      text-wrap: balance;
       color: var(--lgh-ink);
       white-space: nowrap;
       overflow: hidden;
@@ -122,17 +142,37 @@
       border-color: color-mix(in srgb, var(--lgh-accent) 30%, transparent);
       color: var(--lgh-accent);
     }
+    #settings-toggle svg {
+      transition: transform var(--lgh-dur-spring) var(--lgh-ease-spring);
+    }
+    #settings-toggle[aria-expanded="true"] svg {
+      transform: rotate(45deg);
+    }
+    .settings-back svg {
+      transition: transform var(--lgh-dur-fast) var(--lgh-ease);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .settings-back:hover svg { transform: translateX(-2px); }
+    }
 
-    /* View Pane */
+    /* View Pane (animates only on user-initiated view switch, skipped on initial popup load) */
     .view-pane {
       width: 100%;
       min-width: 0;
-      opacity: 1;
-      transform: translateY(0);
-      transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease);
     }
-    @starting-style {
-      .view-pane { opacity: 0; transform: translateY(3px); }
+    .view-pane.is-entering-right {
+      animation: lgh-view-in-right 170ms var(--lgh-ease) both;
+    }
+    .view-pane.is-entering-left {
+      animation: lgh-view-in-left 170ms var(--lgh-ease) both;
+    }
+    @keyframes lgh-view-in-right {
+      from { opacity: 0; transform: translateX(8px); }
+      to { opacity: 1; transform: translateX(0); }
+    }
+    @keyframes lgh-view-in-left {
+      from { opacity: 0; transform: translateX(-8px); }
+      to { opacity: 1; transform: translateX(0); }
     }
 
     /* Primary / Secondary Buttons */
@@ -150,7 +190,7 @@
       cursor: pointer;
       transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
     }
-    .btn-primary:active:not(:disabled) { transform: scale(0.98); }
+    .btn-primary:active:not(:disabled) { transform: scale(0.96); }
     .btn-primary[data-variant="primary"] {
       background: var(--lgh-cta-bg);
       color: var(--lgh-cta-fg);
@@ -272,6 +312,7 @@
       margin-bottom: 7px;
     }
     .lgh-tabs {
+      position: relative;
       display: inline-flex;
       align-items: center;
       gap: 2px;
@@ -280,7 +321,27 @@
       background: var(--lgh-surface-subtle);
       border: 1px solid var(--lgh-border);
     }
+    .lgh-tabs-indicator {
+      position: absolute;
+      top: 2px;
+      bottom: 2px;
+      left: 0;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface-active);
+      box-shadow: var(--lgh-shadow-sm);
+      pointer-events: none;
+      opacity: 0;
+      transition:
+        transform var(--lgh-dur-spring) var(--lgh-ease-in-out),
+        width var(--lgh-dur-spring) var(--lgh-ease-in-out),
+        opacity var(--lgh-dur-fast) ease;
+    }
+    .lgh-tabs-indicator[data-ready="true"] {
+      opacity: 1;
+    }
     .lgh-tab {
+      position: relative;
+      z-index: 1;
       height: 24px;
       padding: 0 8px;
       border: 0;
@@ -289,16 +350,15 @@
       color: var(--lgh-muted);
       font: 550 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       cursor: pointer;
-      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
+      transition: color var(--lgh-dur-fast) ease, transform var(--lgh-dur-press) var(--lgh-ease);
     }
+    .lgh-tab:active { transform: scale(0.96); }
     @media (hover: hover) and (pointer: fine) {
       .lgh-tab:hover:not(.is-active) { color: var(--lgh-ink); }
     }
     .lgh-tab.is-active {
-      background: var(--lgh-surface-active);
       color: var(--lgh-ink);
       font-weight: 600;
-      box-shadow: var(--lgh-shadow-sm);
     }
     .media-group-label {
       flex-shrink: 0;
@@ -319,11 +379,20 @@
       flex-direction: column;
       gap: 7px;
       opacity: 1;
-      transform: translateY(0);
-      transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease), border-color var(--lgh-dur-fast) ease;
+      transform: translateY(0) scale(1);
+      transition:
+        opacity var(--lgh-dur-base) var(--lgh-ease) calc(var(--lgh-stagger, 0) * 35ms),
+        transform var(--lgh-dur-base) var(--lgh-ease) calc(var(--lgh-stagger, 0) * 35ms),
+        border-color var(--lgh-dur-fast) ease;
     }
     @starting-style {
-      .card { opacity: 0; transform: translateY(3px); }
+      .card { opacity: 0; transform: translateY(5px) scale(0.985); }
+    }
+    .card.is-exiting {
+      opacity: 0;
+      transform: scale(0.96);
+      transition-delay: 0ms;
+      pointer-events: none;
     }
     .card.is-compact {
       flex-direction: row;
@@ -704,6 +773,7 @@
       font-size: var(--lgh-text-xs);
       color: var(--lgh-muted);
       line-height: 1.35;
+      text-wrap: pretty;
     }
     .lgh-switch {
       position: relative;
@@ -715,7 +785,13 @@
       border-radius: var(--lgh-radius-pill);
       background: var(--lgh-surface-subtle);
       cursor: pointer;
-      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease;
+      transition:
+        background-color var(--lgh-dur-base) var(--lgh-ease),
+        border-color var(--lgh-dur-base) var(--lgh-ease),
+        transform var(--lgh-dur-press) var(--lgh-ease);
+    }
+    .lgh-switch:active {
+      transform: scale(0.96);
     }
     .lgh-switch[aria-checked="true"] {
       background: var(--lgh-cta-bg);
@@ -725,38 +801,55 @@
       display: block;
       width: 16px;
       height: 16px;
-      border-radius: 50%;
+      border-radius: var(--lgh-radius-pill);
       background: #ffffff;
-      box-shadow: 0 1px 2px rgba(0, 0, 0, 0.22);
+      box-shadow: 0 1px 3px rgba(0, 0, 0, 0.24);
       transform: translateX(0);
-      transition: transform var(--lgh-dur-base) var(--lgh-ease);
+      transition: transform var(--lgh-dur-spring) var(--lgh-ease-spring);
     }
     .lgh-switch[aria-checked="true"] .lgh-switch-thumb {
       transform: translateX(16px);
     }
 
+    #sites-count {
+      font-variant-numeric: tabular-nums;
+    }
     .sites-list {
       margin: 6px 0 0;
       padding: 0;
       list-style: none;
       display: flex;
-      flex-direction: column;
-      gap: 6px;
-      max-height: 170px;
+      flex-wrap: wrap;
+      gap: 5px;
+      max-height: 92px;
       overflow-y: auto;
       overflow-x: hidden;
     }
     .site-item {
-      display: flex;
+      display: inline-flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 6px 8px 6px 10px;
-      border-radius: var(--lgh-radius-md);
+      gap: 4px;
+      max-width: 100%;
+      padding: 3px 4px 3px 8px;
+      border-radius: var(--lgh-radius-pill);
       background: var(--lgh-surface-subtle);
-      font: 500 var(--lgh-text-xs)/1.3 var(--lgh-font-mono);
+      border: 1px solid var(--lgh-border);
+      font: 500 11.5px/1.2 var(--lgh-font-mono);
       color: var(--lgh-body);
       min-width: 0;
+      opacity: 1;
+      transform: scale(1);
+      transition: opacity 140ms var(--lgh-ease), transform 140ms var(--lgh-ease);
+    }
+    .site-item > span {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .site-item.is-exiting {
+      opacity: 0;
+      transform: scale(0.92);
+      pointer-events: none;
     }
     .site-item span {
       min-width: 0;
@@ -771,13 +864,14 @@
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      width: 26px;
-      height: 26px;
-      border-radius: var(--lgh-radius-sm);
+      width: 20px;
+      height: 20px;
+      border-radius: 50%;
       cursor: pointer;
       flex-shrink: 0;
-      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
+      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease, transform var(--lgh-dur-press) var(--lgh-ease);
     }
+    .site-remove:active { transform: scale(0.96); }
     @media (hover: hover) and (pointer: fine) {
       .site-remove:hover { background: var(--lgh-danger-soft); color: var(--lgh-danger); }
     }
@@ -818,23 +912,299 @@
     :focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
 
     @media (prefers-reduced-motion: reduce) {
-      .view-pane, .card, .toast, .lgh-switch-thumb {
+      .view-pane.is-entering-right, .view-pane.is-entering-left {
+        animation: none !important;
+      }
+      .view-pane, .card, .toast {
         transform: none !important;
         transition: opacity 120ms ease !important;
       }
-      .icon-btn, .btn-primary, .action-btn, .mini-btn, .ghost-pill-btn, .settings-back, .site-remove, .progress-fill, .lgh-switch {
+      .lgh-switch-thumb {
+        transition: transform 140ms var(--lgh-ease) !important;
+      }
+      .icon-btn, .btn-primary, .action-btn, .mini-btn, .ghost-pill-btn, .settings-back, .site-remove, .progress-fill, .lgh-tabs-indicator, .lgh-tab, #settings-toggle svg, .settings-back svg, .site-item, .folder-card-collapse, .folder-card-inner, .collapsible-body, .collapse-toggle-btn, .recent-row {
         transition: none !important;
       }
     }
+    .folder-card-collapse {
+      display: grid;
+      grid-template-rows: 1fr;
+      margin-top: 12px;
+      transition:
+        grid-template-rows 220ms var(--lgh-ease),
+        margin-top 220ms var(--lgh-ease),
+        opacity 180ms ease;
+    }
+    .folder-card-collapse[data-open="false"] {
+      grid-template-rows: 0fr;
+      margin-top: 0;
+      opacity: 0;
+      pointer-events: none;
+    }
+    .folder-card-inner {
+      overflow: hidden;
+      transform: translateY(0);
+      transition: transform 220ms var(--lgh-ease);
+    }
+    .folder-card-collapse[data-open="false"] .folder-card-inner {
+      transform: translateY(-6px);
+    }
+    .folder-card {
+      padding: 11px 12px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
+      border: 1px solid var(--lgh-border);
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+    }
+
+    .folder-card-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+    }
+
+    .folder-card-label {
+      display: inline-flex;
+      align-items: center;
+      gap: 8px;
+      min-width: 0;
+    }
+
+    .folder-card-icon {
+      width: 26px;
+      height: 26px;
+      border-radius: var(--lgh-radius-sm);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: var(--lgh-accent-soft);
+      color: var(--lgh-accent);
+      transition: background-color 180ms ease, color 180ms ease;
+    }
+    .folder-card[data-state="ok"] .folder-card-icon {
+      background: var(--lgh-success-soft);
+      color: var(--lgh-success);
+    }
+    .folder-card[data-state="warn"] .folder-card-icon {
+      background: var(--lgh-warn-soft);
+      color: var(--lgh-warn);
+    }
+
+    .folder-card-title {
+      font-size: 12.5px;
+      font-weight: 600;
+      color: var(--lgh-ink);
+    }
+
+    .folder-status {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      font-size: 11.5px;
+      font-weight: 500;
+      color: var(--lgh-muted);
+      min-width: 0;
+    }
+
+    .folder-status-dot {
+      width: 7px;
+      height: 7px;
+      border-radius: 50%;
+      flex-shrink: 0;
+      background: var(--lgh-dot);
+    }
+
+    .folder-status[data-state="ok"] { color: var(--lgh-success); }
+    .folder-status[data-state="ok"] .folder-status-dot { background: var(--lgh-success); }
+    .folder-status[data-state="warn"] { color: var(--lgh-warn); }
+    .folder-status[data-state="warn"] .folder-status-dot { background: var(--lgh-warn); }
+
+    .folder-status-text {
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+
+    .folder-card-actions {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+
+    .folder-card-actions .btn-mini {
+      height: 32px;
+      font-size: 12px;
+      padding: 0 12px;
+    }
+    #direct-folder-clear {
+      width: auto;
+      flex-shrink: 0;
+    }
+
+    /* Collapsible Panels (Recent Downloads & Allowed Sites) */
+    .collapsible-head {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      cursor: pointer;
+      user-select: none;
+    }
+    .collapsible-head-left {
+      display: flex;
+      flex-direction: column;
+      gap: 2px;
+      min-width: 0;
+      flex: 1;
+    }
+    .collapsible-preview {
+      font: 500 11.5px/1.25 var(--lgh-font-mono);
+      color: var(--lgh-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+      opacity: 1;
+      transition: opacity var(--lgh-dur-fast) ease;
+    }
+    .collapsible-panel[data-open="true"] .collapsible-preview {
+      display: none;
+    }
+    .collapsible-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .collapse-toggle-btn {
+      width: 26px;
+      height: 26px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-body);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease, transform var(--lgh-dur-press) var(--lgh-ease);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .collapse-toggle-btn:hover { background: var(--lgh-surface-hover); color: var(--lgh-ink); }
+    }
+    .collapse-toggle-btn:active { transform: scale(0.96); }
+
+    .collapsible-body {
+      display: grid;
+      grid-template-rows: 0fr;
+      opacity: 0;
+      margin-top: 0;
+      transition:
+        grid-template-rows var(--lgh-dur-spring) var(--lgh-ease),
+        margin-top var(--lgh-dur-spring) var(--lgh-ease),
+        opacity var(--lgh-dur-base) ease;
+    }
+    .collapsible-panel[data-open="true"] .collapsible-body {
+      grid-template-rows: 1fr;
+      opacity: 1;
+      margin-top: 8px;
+    }
+    .collapsible-inner {
+      overflow: hidden;
+      min-height: 0;
+    }
+
+    #recent-count {
+      font-variant-numeric: tabular-nums;
+    }
+    .recent-list {
+      display: flex;
+      flex-direction: column;
+      gap: 5px;
+      max-height: 184px;
+      overflow-y: auto;
+      overflow-x: hidden;
+      margin: 0;
+      padding: 0;
+      list-style: none;
+    }
+    .recent-row {
+      width: 100%;
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      padding: 7px 8px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-ink);
+      text-align: left;
+      cursor: pointer;
+      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-press) var(--lgh-ease);
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .recent-row:hover { background: var(--lgh-surface-hover); border-color: var(--lgh-border-strong); }
+    }
+    .recent-row:active { transform: scale(0.96); }
+    .recent-glyph {
+      width: 26px;
+      height: 26px;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface);
+      border: 1px solid var(--lgh-border);
+      color: var(--lgh-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+    }
+    .recent-copy {
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+      min-width: 0;
+      flex: 1;
+    }
+    .recent-name {
+      font: 600 12px/1.25 var(--lgh-font-sans);
+      color: var(--lgh-ink);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .recent-path {
+      font: 500 11px/1.25 var(--lgh-font-mono);
+      color: var(--lgh-muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .recent-meta {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+      font: 500 11px/1 var(--lgh-font-mono);
+      font-variant-numeric: tabular-nums;
+      color: var(--lgh-muted);
+    }
+
   </style>
   <script src="shared/ui-core.js"></script>
+  <script src="shared/fs-handle.js"></script>
   <script src="popup.js"></script>
 </head>
 <body>
   <header class="header-shell surface">
-    <div class="brand-stack">
-      <h1>Mega Grab</h1>
-      <span id="status" class="status" data-state="neutral">Opt-in inactive</span>
+    <div class="brand-row">
+      <img class="brand-logo" src="icons/icon48.png" alt="" width="30" height="30">
+      <div class="brand-stack">
+        <h1>Mega Grab</h1>
+        <span id="status" class="status" data-state="neutral">Opt-in inactive</span>
+      </div>
     </div>
     <div class="header-actions">
       <button id="theme-toggle" class="icon-btn" type="button" title="Toggle theme" aria-label="Toggle theme" aria-pressed="false"></button>
@@ -874,6 +1244,26 @@
         <div id="streams-list" class="card-list" hidden></div>
       </section>
     </div>
+
+    <section id="recent-section" class="section" hidden>
+      <div id="recent-panel" class="settings-panel surface collapsible-panel" data-open="false">
+        <div id="recent-head" class="collapsible-head" role="button" tabindex="0" aria-expanded="false" aria-controls="recent-body">
+          <div class="collapsible-head-left">
+            <span id="recent-count" class="section-title">Recent Downloads (0)</span>
+            <span id="recent-preview" class="collapsible-preview"></span>
+          </div>
+          <div class="collapsible-actions">
+            <button id="recent-clear" class="ghost-pill-btn" type="button" title="Clear recent history">Clear</button>
+            <button id="recent-toggle" class="collapse-toggle-btn" type="button" aria-label="Expand recent downloads" aria-expanded="false"></button>
+          </div>
+        </div>
+        <div id="recent-body" class="collapsible-body">
+          <div class="collapsible-inner">
+            <ul id="recent-list" class="recent-list"></ul>
+          </div>
+        </div>
+      </div>
+    </section>
   </main>
 
   <!-- SETTINGS VIEW -->
@@ -885,15 +1275,48 @@
         <span class="section-title">Engine Options</span>
       </div>
       <div id="settings-switches" class="toggles"></div>
+      <div id="direct-folder-collapse" class="folder-card-collapse" data-open="true" hidden>
+        <div class="folder-card-inner">
+          <div id="direct-folder-card" class="folder-card" data-state="neutral">
+            <div class="folder-card-head">
+              <span class="folder-card-label">
+                <span id="direct-folder-icon" class="folder-card-icon" aria-hidden="true"></span>
+                <span class="folder-card-title">Direct Save Folder</span>
+              </span>
+              <span id="direct-folder-status" class="folder-status" data-state="neutral">
+                <span class="folder-status-dot" aria-hidden="true"></span>
+                <span id="direct-folder-status-text" class="folder-status-text">Not set</span>
+              </span>
+            </div>
+            <p id="direct-folder-hint" class="hint" style="margin:0;font-size:11.5px;">
+              Pick a folder once to bypass Chrome's "Ask where to save" dialog completely.
+            </p>
+            <div class="folder-card-actions">
+              <button id="direct-folder-action" class="btn-mini btn-primary" data-variant="primary" type="button">Choose Folder</button>
+              <button id="direct-folder-clear" class="btn-mini btn-primary" data-variant="secondary" type="button" hidden>Clear</button>
+            </div>
+          </div>
+        </div>
+      </div>
     </div>
 
     <div class="section">
-      <div class="settings-panel surface">
-        <div class="section-head">
-          <span id="sites-count" class="section-title">Allowed Sites (0)</span>
+      <div id="sites-panel" class="settings-panel surface collapsible-panel" data-open="false">
+        <div id="sites-head" class="collapsible-head" role="button" tabindex="0" aria-expanded="false" aria-controls="sites-body">
+          <div class="collapsible-head-left">
+            <span id="sites-count" class="section-title">Allowed Sites (0)</span>
+            <span id="sites-preview" class="collapsible-preview"></span>
+          </div>
+          <div class="collapsible-actions">
+            <button id="sites-toggle" class="collapse-toggle-btn" type="button" aria-label="Expand allowed sites" aria-expanded="false"></button>
+          </div>
         </div>
-        <p id="sites-empty" class="hint" hidden>No sites enabled yet.</p>
-        <ul id="sites-list" class="sites-list"></ul>
+        <div id="sites-body" class="collapsible-body">
+          <div class="collapsible-inner">
+            <p id="sites-empty" class="hint" hidden>No sites enabled yet.</p>
+            <ul id="sites-list" class="sites-list"></ul>
+          </div>
+        </div>
       </div>
     </div>
   </section>

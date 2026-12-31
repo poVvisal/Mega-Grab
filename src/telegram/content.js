@@ -286,10 +286,13 @@
   let lastSaveClickAt = 0;
 
   const inferTelegramFolder = (kindOrFolder, fileName = "", mime = "") => {
-    if (kindOrFolder === "video" || kindOrFolder === "audio" || kindOrFolder === "docs") {
+    if (kindOrFolder === "video" || kindOrFolder === "audio" || kindOrFolder === "images" || kindOrFolder === "docs") {
       return kindOrFolder;
     }
-    if (kindOrFolder === "image" || kindOrFolder === "photo" || kindOrFolder === "document") {
+    if (kindOrFolder === "image" || kindOrFolder === "photo") {
+      return "images";
+    }
+    if (kindOrFolder === "document") {
       return "docs";
     }
     const lowerMime = String(mime || "").toLowerCase();
@@ -299,6 +302,9 @@
     }
     if (lowerMime.startsWith("audio/") || /\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName)) {
       return "audio";
+    }
+    if (lowerMime.startsWith("image/") || /\.(?:jpe?g|png|webp|gif|avif|heic|heif|bmp|svg|ico|tiff?)$/.test(lowerName)) {
+      return "images";
     }
     return "docs";
   };
@@ -326,6 +332,122 @@
       );
     });
 
+  const CH_TMD_TO_ISO = "tmd:main->iso";
+  const CH_TMD_TO_MAIN = "tmd:iso->main";
+  const SAVE_CHUNK_BYTES = 2 * 1024 * 1024;
+  const pendingTelegramBlobSaves = new Map();
+
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.__tmdChannel !== CH_TMD_TO_MAIN) return;
+    const { type, detail = {} } = data;
+    const handler = pendingTelegramBlobSaves.get(detail.saveId);
+    if (!handler) return;
+    if (type === "save-blob-ready") handler.onReady(detail.ok);
+    else if (type === "save-blob-chunk-ack") handler.onAck(detail.seq);
+    else if (type === "save-blob-done") handler.onDone(detail);
+  });
+
+  const saveTelegramBlobViaExtension = async (blob, fileName, folder) => {
+    const saveId = `tsv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    let resolveReady;
+    let resolveDone;
+    let ackResolver = null;
+    let doneResolved = false;
+
+    const readyPromise = new Promise((r) => { resolveReady = r; });
+    const donePromise = new Promise((r) => { resolveDone = r; });
+
+    const finishDone = (result) => {
+      if (doneResolved) return;
+      doneResolved = true;
+      resolveReady(false);
+      if (ackResolver) {
+        const fn = ackResolver;
+        ackResolver = null;
+        fn(false);
+      }
+      resolveDone(
+        result && typeof result === "object"
+          ? { ok: Boolean(result.ok), path: result.path || "", downloadId: typeof result.downloadId === "number" ? result.downloadId : null }
+          : { ok: Boolean(result), path: "", downloadId: null }
+      );
+    };
+
+    pendingTelegramBlobSaves.set(saveId, {
+      onReady: (ok) => resolveReady(Boolean(ok)),
+      onAck: () => {
+        if (ackResolver) {
+          const fn = ackResolver;
+          ackResolver = null;
+          fn(true);
+        }
+      },
+      onDone: (detail) => finishDone(detail),
+    });
+
+    try {
+      window.postMessage(
+        {
+          __tmdChannel: CH_TMD_TO_ISO,
+          type: "save-blob-start",
+          detail: {
+            saveId,
+            fileName,
+            folder,
+            mime: blob?.type || "application/octet-stream",
+          },
+        },
+        "*"
+      );
+
+      const readyTimer = setTimeout(() => resolveReady(false), 3000);
+      const isReady = await readyPromise;
+      clearTimeout(readyTimer);
+      if (!isReady || doneResolved) return false;
+
+      const totalSize = blob?.size || 0;
+      for (let offset = 0, seq = 0; offset < totalSize; offset += SAVE_CHUNK_BYTES, seq++) {
+        if (doneResolved) return false;
+        const buf = await blob.slice(offset, Math.min(totalSize, offset + SAVE_CHUNK_BYTES)).arrayBuffer();
+        const ackPromise = new Promise((r) => { ackResolver = r; });
+        const ackTimer = setTimeout(() => {
+          if (ackResolver) {
+            const fn = ackResolver;
+            ackResolver = null;
+            fn(false);
+          }
+        }, 15000);
+        window.postMessage(
+          {
+            __tmdChannel: CH_TMD_TO_ISO,
+            type: "save-blob-chunk",
+            detail: { saveId, seq, buffer: buf },
+          },
+          "*",
+          [buf]
+        );
+        const acked = await ackPromise;
+        clearTimeout(ackTimer);
+        if (!acked || doneResolved) return false;
+      }
+
+      window.postMessage(
+        { __tmdChannel: CH_TMD_TO_ISO, type: "save-blob-end", detail: { saveId } },
+        "*"
+      );
+      const doneTimer = setTimeout(() => finishDone(false), 15000);
+      const result = await donePromise;
+      clearTimeout(doneTimer);
+      return result;
+    } catch {
+      return { ok: false, path: "", downloadId: null };
+    } finally {
+      pendingTelegramBlobSaves.delete(saveId);
+    }
+  };
+
   const flushSaveBlobQueue = () => {
     if (!saveBlobQueue.length) {
       saveBlobTimer = null;
@@ -342,18 +464,31 @@
     lastSaveClickAt = Date.now();
     (async () => {
       try {
-        const url = URL.createObjectURL(blob);
         const resolvedFolder = inferTelegramFolder(folder, fileName, blob?.type);
-        await registerTelegramDownloadRoute(url, fileName, resolvedFolder);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = fileName;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        // Let the browser consume the URL before releasing it.
-        setTimeout(() => URL.revokeObjectURL(url), 60000);
-        resolve();
+        const autoSaveEnabled = document.documentElement.dataset.lghAutoSave !== "false";
+        const silentRes = autoSaveEnabled
+          ? await saveTelegramBlobViaExtension(blob, fileName, resolvedFolder)
+          : { ok: false, path: "", downloadId: null };
+
+        let savedPath = silentRes?.path || "";
+        let downloadId = typeof silentRes?.downloadId === "number" ? silentRes.downloadId : null;
+
+        if (!silentRes?.ok) {
+          const url = URL.createObjectURL(blob);
+          await registerTelegramDownloadRoute(url, fileName, resolvedFolder);
+          const anchor = document.createElement("a");
+          anchor.dataset.lghInternal = "1";
+          anchor.href = url;
+          anchor.download = fileName;
+          document.body.appendChild(anchor);
+          anchor.click();
+          anchor.remove();
+          // Let the browser consume the URL before releasing it.
+          setTimeout(() => URL.revokeObjectURL(url), 60000);
+          const organizeEnabled = document.documentElement.dataset.lghOrganizeFolders !== "false";
+          savedPath = organizeEnabled ? `mega-grab/${resolvedFolder}/${fileName}` : fileName;
+        }
+        resolve({ path: savedPath, folder: resolvedFolder, downloadId });
       } catch (error) {
         reject(error);
       }
@@ -547,13 +682,37 @@
       card.className = "tel-task";
       card.tabIndex = -1;
       card.innerHTML = `
-        <div class="tel-task-heading"><p class="filename" dir="auto"></p><button type="button" data-action="dismiss">${renderIcon("x", 14, 2) || "&times;"}</button></div>
+        <div class="tel-task-heading">
+          <span class="tel-task-glyph" aria-hidden="true"></span>
+          <p class="filename" dir="auto"></p>
+          <button type="button" data-action="dismiss">${renderIcon("x", 13, 2.1) || "&times;"}</button>
+        </div>
         <span class="tel-task-state" role="status" aria-live="polite"></span>
         <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div></div></div>
         <div class="tel-task-meta"><span class="tel-task-progress-label"></span><span class="tel-task-details"></span></div>
+        <button type="button" class="tel-task-path" hidden></button>
         <p class="tel-task-error"></p>
         <div class="tel-task-actions"><button type="button" data-action="cancel"></button><button type="button" data-action="retry" hidden></button></div>`;
       card.querySelector('[data-action="dismiss"]').onclick = () => dismissTask(task);
+      card.querySelector(".tel-task-path").onclick = async () => {
+        if (typeof task.downloadId === "number") {
+          window.dispatchEvent(new CustomEvent("tmd:show-download", { detail: { downloadId: task.downloadId } }));
+          return;
+        }
+        if (task.savedPath) {
+          try {
+            await navigator.clipboard.writeText(task.savedPath);
+            const pathBtn = card.querySelector(".tel-task-path");
+            if (pathBtn) {
+              const prev = pathBtn.dataset.pathLabel || task.savedPath;
+              pathBtn.textContent = `Copied: ${prev}`;
+              setTimeout(() => {
+                if (pathBtn.isConnected) pathBtn.textContent = prev;
+              }, 1400);
+            }
+          } catch {}
+        }
+      };
       card.querySelector('[data-action="cancel"]').onclick = () => {
         if (task.finished || task.state === "saving") return;
         task.controller.abort(new DOMException("Download cancelled", "AbortError"));
@@ -580,6 +739,15 @@
     const title = card.querySelector(".filename");
     title.textContent = task.fileName;
     title.title = task.fileName;
+    const glyphEl = card.querySelector(".tel-task-glyph");
+    if (glyphEl) {
+      const folder = inferTelegramFolder(task.kind || "", task.fileName || "", "");
+      const iconName = folder === "video" ? "film" : folder === "audio" ? "music" : folder === "images" ? "image" : "fileText";
+      if (glyphEl.dataset.icon !== iconName) {
+        glyphEl.dataset.icon = iconName;
+        glyphEl.innerHTML = renderIcon(iconName, 14, 2);
+      }
+    }
     const state = card.querySelector(".tel-task-state");
     if (state.textContent !== label) state.textContent = label;
     const progress = card.querySelector(".progress");
@@ -616,6 +784,19 @@
       : "";
     card.querySelector(".tel-task-details").textContent =
       sizeText + (task.state === "downloading" && task.received ? ` \u00b7 ${t("rate", { speed: formatBytes(speed) })}` : "");
+    const pathBtn = card.querySelector(".tel-task-path");
+    if (pathBtn) {
+      if (task.savedPath) {
+        pathBtn.hidden = false;
+        pathBtn.dataset.pathLabel = task.savedPath;
+        pathBtn.textContent = task.savedPath;
+        pathBtn.title = typeof task.downloadId === "number"
+          ? `Show in folder: ${task.savedPath}`
+          : `Click to copy path: ${task.savedPath}`;
+      } else {
+        pathBtn.hidden = true;
+      }
+    }
     const error = card.querySelector(".tel-task-error");
     error.textContent = formatDownloadError(task.error);
     error.hidden = !task.error;
@@ -709,7 +890,9 @@
         }
         task.state = "saving";
         renderTask(task);
-        await saveMediaBlob(blob, task.fileName, inferTelegramFolder("", task.fileName, blob.type));
+        const saveInfo = await saveMediaBlob(blob, task.fileName, inferTelegramFolder("", task.fileName, blob.type));
+        if (saveInfo?.path) task.savedPath = saveInfo.path;
+        if (typeof saveInfo?.downloadId === "number") task.downloadId = saveInfo.downloadId;
         finishTask(task, "handedOff");
         return;
       }
@@ -742,7 +925,11 @@
       task.state = "saving";
       renderTask(task);
       if (writable) await writable.close();
-      else await saveMediaBlob(new Blob(parts, { type: mime }), task.fileName, task.kind);
+      else {
+        const saveInfo = await saveMediaBlob(new Blob(parts, { type: mime }), task.fileName, task.kind);
+        if (saveInfo?.path) task.savedPath = saveInfo.path;
+        if (typeof saveInfo?.downloadId === "number") task.downloadId = saveInfo.downloadId;
+      }
       finishTask(task, writable ? "completed" : "handedOff");
     } catch (error) {
       if (writable) {
@@ -802,9 +989,11 @@
       pumpDownloads();
     };
     const organizeEnabled = document.documentElement.dataset.lghOrganizeFolders !== "false";
+    const autoSaveEnabled = document.documentElement.dataset.lghAutoSave !== "false";
     const useSavePicker =
       !task.batch &&
       !organizeEnabled &&
+      !autoSaveEnabled &&
       kind !== "image" &&
       typeof window.showSaveFilePicker === "function" &&
       window.self === window.top;
@@ -1208,7 +1397,151 @@
       </div>
       <h2 class="tel-panel-title"></h2>
     </div>
-    <div id="tel-task-list" class="tel-task-list"></div>`;
+    <div id="tel-task-list" class="tel-task-list"></div>
+    <div class="tel-recent-panel" data-open="false" hidden>
+      <div class="tel-recent-head" role="button" tabindex="0" aria-expanded="false">
+        <div class="tel-recent-head-left">
+          <span class="tel-recent-title">Recent Downloads (0)</span>
+          <span class="tel-recent-preview"></span>
+        </div>
+        <div class="tel-recent-actions">
+          <button class="tel-recent-clear" type="button" title="Clear recent history">Clear</button>
+          <button class="tel-recent-toggle" type="button" aria-label="Expand recent downloads" aria-expanded="false"></button>
+        </div>
+      </div>
+      <div class="tel-recent-body">
+        <div class="tel-recent-inner">
+          <ul class="tel-recent-list"></ul>
+        </div>
+      </div>
+    </div>`;
+
+  let tgRecentExpanded = false;
+  try {
+    tgRecentExpanded = localStorage.getItem("lgh_sec_tg_recent") === "1";
+  } catch {}
+  let tgRecentItems = [];
+
+  const syncTgRecentToggle = ({ animate = false } = {}) => {
+    const recPanel = panel.querySelector(".tel-recent-panel");
+    const recHead = panel.querySelector(".tel-recent-head");
+    const recBtn = panel.querySelector(".tel-recent-toggle");
+    if (!recPanel || !recBtn) return;
+    recPanel.dataset.open = tgRecentExpanded ? "true" : "false";
+    recHead?.setAttribute("aria-expanded", String(tgRecentExpanded));
+    recBtn.setAttribute("aria-expanded", String(tgRecentExpanded));
+    recBtn.setAttribute("aria-label", `${tgRecentExpanded ? "Collapse" : "Expand"} recent downloads`);
+    const markup = renderIcon(tgRecentExpanded ? "chevronsDownUp" : "chevronsUpDown", 13, 2);
+    if (typeof window.__LGH_UI__?.animateIconSwap === "function") {
+      window.__LGH_UI__.animateIconSwap(recBtn, markup, { animate });
+    } else {
+      recBtn.innerHTML = markup;
+    }
+  };
+
+  const renderTgRecentDownloads = () => {
+    const recPanel = panel.querySelector(".tel-recent-panel");
+    const countEl = panel.querySelector(".tel-recent-title");
+    const previewEl = panel.querySelector(".tel-recent-preview");
+    const listEl = panel.querySelector(".tel-recent-list");
+    if (!recPanel || !listEl) return;
+
+    if (!Array.isArray(tgRecentItems) || tgRecentItems.length === 0) {
+      recPanel.hidden = true;
+      return;
+    }
+    recPanel.hidden = false;
+    countEl.textContent = `Recent Downloads (${tgRecentItems.length})`;
+    const latest = tgRecentItems[0];
+    previewEl.textContent = latest?.path || latest?.fileName || "";
+    previewEl.title = latest?.path || latest?.fileName || "";
+
+    listEl.replaceChildren();
+    for (const item of tgRecentItems) {
+      const li = document.createElement("li");
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "tel-recent-row";
+      btn.title = typeof item.downloadId === "number"
+        ? `Show in folder: ${item.path}`
+        : `Click to copy path: ${item.path}`;
+
+      const glyph = document.createElement("span");
+      glyph.className = "tel-task-glyph";
+      const iconName =
+        item.folder === "video" ? "film" : item.folder === "audio" ? "music" : item.folder === "images" ? "image" : "fileText";
+      glyph.innerHTML = renderIcon(iconName, 13, 2);
+
+      const copy = document.createElement("span");
+      copy.className = "tel-recent-copy";
+      const nameEl = document.createElement("span");
+      nameEl.className = "tel-recent-name";
+      nameEl.textContent = item.fileName || "download";
+      const pathEl = document.createElement("span");
+      pathEl.className = "tel-recent-path";
+      pathEl.textContent = item.path || item.fileName || "";
+      copy.append(nameEl, pathEl);
+
+      const meta = document.createElement("span");
+      meta.className = "tel-recent-meta";
+      if (item.size > 0) {
+        const s = document.createElement("span");
+        s.textContent = formatBytes(item.size);
+        meta.appendChild(s);
+      }
+      const act = document.createElement("span");
+      act.innerHTML = renderIcon(typeof item.downloadId === "number" ? "folderOpen" : "copy", 12, 2);
+      meta.appendChild(act);
+
+      btn.onclick = async () => {
+        if (typeof item.downloadId === "number") {
+          window.dispatchEvent(new CustomEvent("tmd:show-download", { detail: { downloadId: item.downloadId } }));
+          return;
+        }
+        try {
+          await navigator.clipboard.writeText(item.path || item.fileName || "");
+          pathEl.textContent = `Copied: ${item.path || item.fileName}`;
+          setTimeout(() => {
+            if (pathEl.isConnected) pathEl.textContent = item.path || item.fileName || "";
+          }, 1300);
+        } catch {}
+      };
+
+      btn.append(glyph, copy, meta);
+      li.appendChild(btn);
+      listEl.appendChild(li);
+    }
+  };
+
+  const toggleTgRecent = () => {
+    tgRecentExpanded = !tgRecentExpanded;
+    try { localStorage.setItem("lgh_sec_tg_recent", tgRecentExpanded ? "1" : "0"); } catch {}
+    syncTgRecentToggle({ animate: true });
+  };
+
+  panel.querySelector(".tel-recent-head")?.addEventListener("click", (e) => {
+    if (e.target?.closest?.(".tel-recent-clear")) return;
+    toggleTgRecent();
+  });
+  panel.querySelector(".tel-recent-head")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter" || e.key === " ") {
+      e.preventDefault();
+      toggleTgRecent();
+    }
+  });
+  panel.querySelector(".tel-recent-clear")?.addEventListener("click", (e) => {
+    e.stopPropagation();
+    tgRecentItems = [];
+    renderTgRecentDownloads();
+    window.dispatchEvent(new CustomEvent("tmd:clear-recent"));
+  });
+
+  window.addEventListener("tmd:recent-changed", (event) => {
+    tgRecentItems = Array.isArray(event?.detail?.items) ? event.detail.items : [];
+    renderTgRecentDownloads();
+  });
+  syncTgRecentToggle({ animate: false });
+  window.dispatchEvent(new CustomEvent("tmd:request-recent"));
   const panelHeading = panel.querySelector(".tel-panel-heading");
   const isInteractiveDragTarget = (target) => {
     const element = target instanceof Element ? target : target?.parentElement;

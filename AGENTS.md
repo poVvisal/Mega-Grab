@@ -1,29 +1,26 @@
 # Mega Grab — Agent Entry
 
-Universal Chrome/Edge (MV3) and Firefox (MV2) media downloader combining opt-in HLS/MP4 prefetching & TS-to-MP4 remuxing, Telegram WebK/WebA media downloading (`src/telegram/`), and Addoncrop YouTube Downloader (`vendor/`). Zero npm dependencies; Node.js 18+ builds `dist/chrome/` and `dist/firefox/`.
+Universal Chrome/Edge (MV3) and Firefox 128+ (MV2) media downloader combining opt-in HLS/MP4 prefetching & TS/fMP4 remuxing, Telegram WebK/WebA downloading (`src/telegram/`), and Addoncrop YouTube Downloader (`vendor/`). Zero npm dependencies; Node.js 18+ builds `dist/chrome/` and `dist/firefox/`.
 
 ## Map
 
 | Location | Role | Read when |
 |---|---|---|
-| [CONTEXT.md](CONTEXT.md) | Repo map, cross-world contracts, change-impact table, recent changes | Before editing any file in `src/`, `manifests/`, or `scripts/` |
+| [CONTEXT.md](CONTEXT.md) | L1 architecture overview, recent changes, build & check commands | Orientation at session start |
+| [map/AGENTS.md](map/AGENTS.md) | System Map L0 catalog (23 object cards, 5 processes, name collisions) | Before editing any file in `src/`, `manifests/`, `scripts/`, or CI |
+| [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | Change-impact index & external consumers | Before modifying shared contracts, manifests, or files |
 | [README.md](README.md) | User-facing overview, install, and build docs | Updating user docs or release notes |
-| `src/` | Extension runtime source (HLS `MAIN`/`ISOLATED`, Telegram `src/telegram/`, background worker, unified popup) | Editing extension behavior (pick only the target file from [CONTEXT.md](CONTEXT.md)) |
-| `vendor/` | Embedded CrossPilot runtime (`vendor/crosspilot/`) and Addoncrop YouTube Downloader (`vendor/youtube-downloader/`) | Updating the bundled YouTube Downloader or CrossPilot bridge |
-| `manifests/` | `base.json` + `chrome.json` overrides merged into `manifest.json` | Changing permissions, version, icons, or Chrome-specific keys |
-| `scripts/` | `build.mjs` (zero-dep builder/packager) and `check.mjs` (sync & integrity checker) | Changing build targets, packaging, or repo checks |
-| `.github/workflows/release.yml` | CI check, build, checksum, and GitHub Release publishing | Changing CI or release behavior |
+| `src/` | First-party extension runtime (HLS/MP4 `MAIN`/`ISOLATED`, shared UI, Telegram WebK/WebA, background, popup) | Open only the target card + source slice routed by [map/AGENTS.md](map/AGENTS.md) |
+| `vendor/` | Third-party CrossPilot MV2 sandbox (`vendor/crosspilot/`) & Addoncrop YouTube Downloader (`vendor/youtube-downloader/`) | Updating bundled YouTube integration (see [youtube-crosspilot-boundary.md](map/objects/extension-core/youtube-crosspilot-boundary.md)) |
+| `manifests/` | `base.json` + `chrome.json` (MV3) + `firefox.json` (MV2) overrides | Changing permissions, version, icons, or browser targets |
+| `scripts/` | `build.mjs` (zero-dep builder/packager) and `check.mjs` (syntax, parity, symbols, ICM map checks) | Changing build targets, packaging, or verification checks |
 
 ## Route by task
 
-- **Stream detection, prefetching, caching, downloading, or HLS parsing** → read [CONTEXT.md](CONTEXT.md) then `src/engine.js`.
-- **MPEG-TS → MP4 remuxing or fMP4 dual-track merging** → read [CONTEXT.md](CONTEXT.md) then `src/muxer.js`.
-- **In-page floating pill or draggable downloads card** → read [CONTEXT.md](CONTEXT.md) then `src/ui.js`.
-- **Telegram WebK downloader** → read [CONTEXT.md](CONTEXT.md) then `src/telegram/content.js`, `src/telegram/webk-batch.js`, and `src/telegram/theme-bridge.js`.
-- **Toolbar popup UI, theme toggle, domain allowlist, or context cards** → read [CONTEXT.md](CONTEXT.md) then `src/popup.html` and `src/popup.js`.
-- **Cross-world relay, CORS/Referer proxy, or YouTube auto-seeding** → read [CONTEXT.md](CONTEXT.md) then `src/bridge.js` and `src/background.js`.
-- **Permissions, version bump, or Chrome target config** → read `manifests/` (`base.json`, `chrome.json`) and [CONTEXT.md](CONTEXT.md).
-- **Add, rename, or remove a file in `src/`** → update `scripts/build.mjs` (`REQUIRED_RUNTIME_FILES`) and `src/background.js` (`syncDynamicContentScripts`, `injectFrameScripts`).
+- **What is X / which file owns Y?** → [map/objects/CONTEXT.md](map/objects/CONTEXT.md) → cluster `_index.md` → object card.
+- **How does a cross-world flow work?** → [map/processes/CONTEXT.md](map/processes/CONTEXT.md).
+- **What does changing `<path>` hit?** → `python -I map/_tools/impact.py <path>` or [map/effects/CONTEXT.md](map/effects/CONTEXT.md).
+- **Add, rename, or remove a file in `src/`** → update [scripts/build.mjs](scripts/build.mjs) (`REQUIRED_RUNTIME_FILES`), [src/background.js](src/background.js) (`syncDynamicContentScripts`, `injectFrameScripts`), and the matching card under `map/objects/`.
 
 ## Quick checks
 
@@ -34,8 +31,8 @@ npm run build
 
 ## Boundaries
 
-- After changing `src/`, `manifests/`, or `scripts/`, update [CONTEXT.md](CONTEXT.md) (`## Recent Changes` and any affected contracts/symbols) and run `npm run check`.
-- Do not slurp all of `src/`. Open only the file(s) routed by [CONTEXT.md](CONTEXT.md).
-- Keep `AGENTS.md` a small router (<60 lines). Put architecture details and contracts in [CONTEXT.md](CONTEXT.md).
-- Ignore `.agents/`, `.claude/`, and `skills-lock.json` — local agent tooling, not part of the extension.
-- `dist/` is generated build output (gitignored); never edit files inside `dist/`.
+- **3-tier read rule:** never slurp `src/` or `map/objects/`. For files >500 lines (`engine.js`, `ui.js`, `muxer.js`, `background.js`, `popup.js`, `telegram/*.js`), grep by the card's `anchor:` first and read only the needed window.
+- After editing `src/`, `manifests/`, or `scripts/`, update the affected card (`anchor`, `depends_on`, `last_verified`), append to `## Recent Changes` in [CONTEXT.md](CONTEXT.md), and run `npm run check`.
+- Keep `AGENTS.md` a small router (<60 lines); `CLAUDE.md` and `GEMINI.md` are one-line pointers here.
+- `reference/2.3.0_0/` is `leftover` (unpacked CrossPilot reference) — excluded from builds and map checks.
+- Ignore `.agents/`, `.claude/`, and `skills-lock.json` (local agent tooling). Never edit files inside `dist/` (gitignored build output).

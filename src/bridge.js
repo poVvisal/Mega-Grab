@@ -22,6 +22,16 @@
 
   const root = document.documentElement;
   const activeProxyPorts = new Map();
+  const activeSavePorts = new Map();
+
+  function bytesToBase64(bytes) {
+    const CHUNK = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(""));
+  }
 
   const isValidTheme = (v) => v === "light" || v === "dark";
   const getSystemTheme = () =>
@@ -70,6 +80,7 @@
           remuxMp4: state.settings?.remuxMp4 !== false,
           downloadSubtitles: state.settings?.downloadSubtitles !== false,
           organizeFolders: state.settings?.organizeFolders !== false,
+          autoSave: state.settings?.autoSave !== false,
         },
         streams: Array.isArray(state.streams) ? state.streams : [],
         tasks: Array.isArray(state.tasks) ? state.tasks : [],
@@ -108,6 +119,7 @@
           remuxMp4: next?.remuxMp4 !== false,
           downloadSubtitles: next?.downloadSubtitles !== false,
           organizeFolders: next?.organizeFolders !== false,
+          autoSave: next?.autoSave !== false,
         },
       });
     }
@@ -192,6 +204,101 @@
         });
       } catch {
         if (detail.routeId) emitToMain("download-route-ack", { routeId: detail.routeId });
+      }
+      return;
+    }
+
+    if (type === "save-blob-start") {
+      const saveId = String(detail.saveId || "");
+      if (!saveId) return;
+      (async () => {
+        try {
+          const prep = await api.runtime.sendMessage({ type: "lgh:prepare-silent-download" });
+          if (!prep?.ok || !prep.portName) {
+            emitToMain("save-blob-done", { saveId, ok: false, error: prep?.error || "Silent download unavailable" });
+            return;
+          }
+          const port = api.runtime.connect({ name: prep.portName });
+          let settled = false;
+          let started = false;
+
+          const finish = (ok, error = "") => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(startTimer);
+            activeSavePorts.delete(saveId);
+            try { port.disconnect(); } catch {}
+            emitToMain("save-blob-done", { saveId, ok, error });
+          };
+
+          const startTimer = setTimeout(() => {
+            if (!started) finish(false, "Silent download receiver timed out");
+          }, 2500);
+
+          activeSavePorts.set(saveId, port);
+
+          port.onMessage.addListener((msg) => {
+            if (!msg || settled) return;
+            if (msg.type === "started") {
+              started = true;
+              clearTimeout(startTimer);
+              emitToMain("save-blob-ready", { saveId, ok: true });
+            } else if (msg.type === "ack") {
+              emitToMain("save-blob-chunk-ack", { saveId, seq: msg.seq });
+            } else if (msg.type === "done") {
+              finish(Boolean(msg.ok), msg.error || "");
+            }
+          });
+
+          port.onDisconnect.addListener(() => {
+            if (!settled) finish(false, "Save port disconnected");
+          });
+
+          port.postMessage({
+            type: "start",
+            saveId,
+            fileName: detail.fileName || "download",
+            folder: detail.folder || "",
+            mime: detail.mime || "application/octet-stream",
+            organizeFolders: prep.organizeFolders !== false,
+          });
+        } catch (err) {
+          emitToMain("save-blob-done", { saveId, ok: false, error: err?.message || "Failed to start silent save" });
+        }
+      })();
+      return;
+    }
+
+    if (type === "save-blob-chunk") {
+      const saveId = String(detail.saveId || "");
+      const port = activeSavePorts.get(saveId);
+      if (!port) return;
+      try {
+        const bytes = detail.buffer instanceof ArrayBuffer ? new Uint8Array(detail.buffer) : new Uint8Array(0);
+        port.postMessage({
+          type: "chunk",
+          saveId,
+          seq: detail.seq,
+          b64: bytes.length ? bytesToBase64(bytes) : "",
+        });
+      } catch (err) {
+        activeSavePorts.delete(saveId);
+        try { port.disconnect(); } catch {}
+        emitToMain("save-blob-done", { saveId, ok: false, error: err?.message || "Chunk relay failed" });
+      }
+      return;
+    }
+
+    if (type === "save-blob-end") {
+      const saveId = String(detail.saveId || "");
+      const port = activeSavePorts.get(saveId);
+      if (!port) return;
+      try {
+        port.postMessage({ type: "end", saveId });
+      } catch (err) {
+        activeSavePorts.delete(saveId);
+        try { port.disconnect(); } catch {}
+        emitToMain("save-blob-done", { saveId, ok: false, error: err?.message || "End relay failed" });
       }
       return;
     }

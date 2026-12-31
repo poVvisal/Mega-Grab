@@ -10,8 +10,9 @@
  *     - No fragile `#L<n>` line-number anchors or `Lines` inventory column.
  *     - All documented contract symbols still exist in their target files.
  *     - `## Recent Changes` exists, has 1..8 bullets.
- *  5. Soft (non-blocking) warning when git commits exist and `src/` or
- *     `manifests/` changed without updating `CONTEXT.md`.
+ *  5. ICM System Map checks (`map/_tools/map_check.py` and `map/_tools/links.py`) via Python 3.
+ *  6. Soft (non-blocking) warning when git commits exist and `src/` or
+ *     `manifests/` changed without updating `CONTEXT.md` or `map/`.
  */
 
 import { execFileSync } from "node:child_process";
@@ -20,7 +21,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
-const SKIP_DIRS = new Set(["node_modules", "dist", "vendor", "_archive", "_templates", "raw"]);
+const SKIP_DIRS = new Set(["node_modules", "dist", "vendor", "reference", "_archive", "_templates", "raw"]);
 const MAX_RECENT_CHANGES = 8;
 
 const CONTRACT_SYMBOLS = [
@@ -196,7 +197,61 @@ if (!recentHeadingMatch) {
   }
 }
 
-// 5. Soft git-diff reminder (only when git repo has at least one commit)
+// 5. ICM System Map verification (map/_tools/map_check.py + map/_tools/links.py)
+function findPython() {
+  for (const cmd of ["python3", "python"]) {
+    try {
+      const out = execFileSync(cmd, ["--version"], { stdio: "pipe", encoding: "utf8" });
+      if (/Python 3\./.test(out)) return cmd;
+    } catch {
+      // Try next candidate
+    }
+  }
+  return null;
+}
+
+const mapCheckScript = path.join(ROOT, "map", "_tools", "map_check.py");
+const mapLinksScript = path.join(ROOT, "map", "_tools", "links.py");
+let icmMapSummary = "skipped";
+
+if (fs.existsSync(mapCheckScript) && fs.existsSync(mapLinksScript)) {
+  const pyCmd = findPython();
+  if (!pyCmd) {
+    errors.push("icm: Python 3 is required to run map/_tools/map_check.py and map/_tools/links.py");
+  } else {
+    try {
+      const out = execFileSync(pyCmd, ["-I", mapCheckScript], {
+        cwd: ROOT,
+        stdio: "pipe",
+        encoding: "utf8",
+      }).trim();
+      for (const line of out.split(/\r?\n/)) {
+        if (/^WARN\b/i.test(line.trim())) warnings.push(`map_check: ${line.trim()}`);
+      }
+    } catch (err) {
+      const msg = [err.stdout?.toString().trim(), err.stderr?.toString().trim()]
+        .filter(Boolean)
+        .join("\n") || err.message;
+      errors.push(`map_check: ${msg}`);
+    }
+
+    try {
+      execFileSync(pyCmd, ["-I", mapLinksScript, ".", "--skip", "reference", "--skip", "vendor"], {
+        cwd: ROOT,
+        stdio: "pipe",
+        encoding: "utf8",
+      });
+      icmMapSummary = "map_check + links ok";
+    } catch (err) {
+      const msg = [err.stdout?.toString().trim(), err.stderr?.toString().trim()]
+        .filter(Boolean)
+        .join("\n") || err.message;
+      errors.push(`map_links: ${msg}`);
+    }
+  }
+}
+
+// 6. Soft git-diff reminder (only when git repo has at least one commit)
 function runGit(args) {
   return execFileSync("git", args, {
     cwd: ROOT,
@@ -225,10 +280,12 @@ try {
   const touchesCode = changed.some(
     (p) => p.startsWith("src/") || p.startsWith("manifests/")
   );
-  const touchesContext = changed.includes("CONTEXT.md");
+  const touchesContext = changed.some(
+    (p) => p === "CONTEXT.md" || p.startsWith("map/")
+  );
   if (touchesCode && !touchesContext) {
     warnings.push(
-      'git: src/ or manifests/ changed without updating CONTEXT.md ("## Recent Changes" / contracts)'
+      'git: src/ or manifests/ changed without updating CONTEXT.md or map/ ("## Recent Changes" / object cards)'
     );
   }
 } catch {
@@ -248,5 +305,5 @@ if (errors.length > 0) {
 }
 
 console.log(
-  `Check passed: ${jsFiles.length} JS files, v${manifestVersion} parity, ${mdFiles.length} md files (${linksChecked} links), ${CONTRACT_SYMBOLS.length} symbols, ${warnings.length} warning(s).`
+  `Check passed: ${jsFiles.length} JS files, v${manifestVersion} parity, ${mdFiles.length} md files (${linksChecked} links), ${CONTRACT_SYMBOLS.length} symbols, ICM (${icmMapSummary}), ${warnings.length} warning(s).`
 );

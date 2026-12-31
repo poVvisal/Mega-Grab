@@ -31,8 +31,12 @@ const FIREFOX_YT_SKIP_FILES = new Set(["manifest.json", "popup.html"]);
 const REQUIRED_RUNTIME_FILES = [
   "background.js",
   "bridge.js",
+  "offscreen-blobs.js",
+  "folder-picker.html",
+  "folder-picker.js",
   "shared/tokens.css",
   "shared/ui-core.js",
+  "shared/fs-handle.js",
   "stream-utils.js",
   "embed-extractors.js",
   "courses/adapters.js",
@@ -306,6 +310,73 @@ function compileShadowTokensCss() {
   return `:host {\n${lightMatch[1].trim()}\n}\n:host([data-theme="dark"]) {\n${darkMatch[1].trim()}\n}`;
 }
 
+function injectOffscreenBlobHelper(outDir) {
+  const offscreenHtmlPath = path.join(outDir, "html", "offscreen.html");
+  if (!fs.existsSync(offscreenHtmlPath)) {
+    throw new Error("Chrome build is missing html/offscreen.html");
+  }
+  const html = fs.readFileSync(offscreenHtmlPath, "utf8");
+  const tags = [
+    '<script src="../shared/fs-handle.js"></script>',
+    '<script src="../offscreen-blobs.js"></script>',
+  ];
+  const missing = tags.filter((tag) => !html.includes(tag));
+  if (missing.length === 0) return;
+  if (!html.includes("</body>")) {
+    throw new Error("html/offscreen.html is missing </body> closing tag");
+  }
+  fs.writeFileSync(
+    offscreenHtmlPath,
+    html.replace("</body>", `    ${missing.join("\n    ")}\n</body>`),
+    "utf8"
+  );
+}
+
+function patchCrossPilotRuntime(outDir) {
+  const guard =
+    '(function(){if(globalThis.__lghCtxGuard)return;globalThis.__lghCtxGuard=true;' +
+    'var m=function(v){return String(v&&v.message||v||"").indexOf("Extension context invalidated")!==-1;};' +
+    'globalThis.addEventListener("unhandledrejection",function(e){if(m(e&&e.reason))e.preventDefault();});' +
+    'globalThis.addEventListener("error",function(e){if(m(e&&(e.error||e.message)))e.preventDefault();});})();\n';
+  for (const rel of ["js/content/bridge.js", "js/content/sandbox-content.js"]) {
+    const filePath = path.join(outDir, rel);
+    if (!fs.existsSync(filePath)) continue;
+    let src = fs.readFileSync(filePath, "utf8");
+    // Prevent webextension-polyfill Promises from rejecting with "Extension context invalidated" after reload
+    src = src.replace(
+      "return new Promise((e,t)=>{const i=m.bind(null,{resolve:e,reject:t});n.push(i),r.sendMessage(...n)})",
+      'return new Promise((e,t)=>{if(!globalThis.chrome?.runtime?.id)return e();const i=m.bind(null,{resolve:e,reject:t});n.push(i);try{r.sendMessage(...n)}catch(err){if(String(err&&err.message||err).includes("Extension context invalidated"))return e();t(err)}})'
+    );
+    src = src.replace(
+      "else t.noCallback?(r[e](...n),i()):r[e](...n,s({resolve:i,reject:a},t))})",
+      'else if(!globalThis.chrome?.runtime?.id)i();else try{t.noCallback?(r[e](...n),i()):r[e](...n,s({resolve:i,reject:a},t))}catch(err){if(String(err&&err.message||err).includes("Extension context invalidated"))return i();a(err)}})'
+    );
+    src = src.replace(
+      "e.runtime.lastError?e.runtime.lastError.message===t?n():r(new Error(e.runtime.lastError.message))",
+      'e.runtime.lastError?(e.runtime.lastError.message===t||String(e.runtime.lastError.message).includes("Extension context invalidated"))?n():r(new Error(e.runtime.lastError.message))'
+    );
+    if (!src.includes("__lghCtxGuard")) {
+      src = guard + src;
+    }
+    fs.writeFileSync(filePath, src, "utf8");
+  }
+
+  // Suppress CrossPilot's unsolicited welcome & recommendations pop-up tabs on first install
+  const bgPath = path.join(outDir, "js", "crosspilot-bg.js");
+  if (fs.existsSync(bgPath)) {
+    let bg = fs.readFileSync(bgPath, "utf8");
+    bg = bg.replace(
+      'await s().tabs.create({url:"https://crosspilot.io/welcome"})',
+      "void 0"
+    );
+    bg = bg.replace(
+      's().tabs.create({url:`${d}?try=${n??1}&type=${e?"p":"web"}&ext=${r?"1":"0"}`})',
+      "void 0"
+    );
+    fs.writeFileSync(bgPath, bg, "utf8");
+  }
+}
+
 function injectShadowTokens(outDir, shadowCss) {
   const uiCorePath = path.join(outDir, "shared", "ui-core.js");
   const src = fs.readFileSync(uiCorePath, "utf8");
@@ -341,6 +412,8 @@ function main() {
     } else {
       copyDir(SRC_DIR, outDir);
       copyDir(path.join(VENDOR_DIR, "crosspilot"), outDir);
+      injectOffscreenBlobHelper(outDir);
+      patchCrossPilotRuntime(outDir);
       packBundledGuestExtension(
         path.join(VENDOR_DIR, "youtube-downloader"),
         path.join(outDir, "bundled", "youtube-downloader-files.json")
