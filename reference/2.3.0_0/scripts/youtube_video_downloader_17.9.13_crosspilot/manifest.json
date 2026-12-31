@@ -1,0 +1,107 @@
+{
+    "manifest_version": 2,
+    "version": "17.9.13",
+    "name": "__MSG_extName__",
+    "description": "__MSG_extDescription__",
+    "default_locale": "en",
+    "icons": {
+        "16": "icons/icon-16.png",
+        "32": "icons/icon-32.png",
+        "64": "icons/icon-64.png",
+        "128": "icons/icon-128.png"
+    },
+    "background": {
+        "scripts": [
+            "js/vendor/runtime.js",
+            "js/vendor/all.js",
+            "js/vendor/background.js",
+            "js/background.js"
+        ]
+    },
+    "options_ui": {
+        "page": "options.html",
+        "open_in_tab": true
+    },
+    "browser_action": {
+        "default_popup": "popup.html",
+        "default_icon": "icons/icon-popup.png"
+    },
+    "content_scripts": [
+        {
+            "matches": [
+                "*://*.youtube.com/*"
+            ],
+            "exclude_matches": [
+                "*://*.youtube.com/embed/*",
+                "*://accounts.youtube.com/*"
+            ],
+            "js": [
+                "js/vendor/runtime.js",
+                "js/vendor/all.js",
+                "js/vendor/page.js",
+                "js/vendor/download.js",
+                "js/content/youtube.js"
+            ],
+            "css": [
+                "css/content/youtube.css"
+            ],
+            "run_at": "document_end"
+        },
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "exclude_matches": [
+                "*://*.youtube.com/*"
+            ],
+            "all_frames": true,
+            "js": [
+                "js/content/handle-links.js"
+            ],
+            "run_at": "document_end"
+        },
+        {
+            "matches": [
+                "<all_urls>"
+            ],
+            "exclude_matches": [
+                "*://*.youtube.com/*"
+            ],
+            "js": [
+                "js/content/addoncrop.js"
+            ],
+            "run_at": "document_end"
+        },
+        {
+            "matches": [
+                "http://*/*",
+                "https://*/*"
+            ],
+            "exclude_matches": [
+                "*://*.youtube.com/*"
+            ],
+            "js": [
+                "js/content/rc.js"
+            ],
+            "run_at": "document_start",
+            "all_frames": true
+        }
+    ],
+    "permissions": [
+        "alarms",
+        "http://*/*",
+        "https://*/*",
+        "storage",
+        "tabs",
+        "downloads",
+        "downloads.open",
+        "webRequest"
+    ],
+    "web_accessible_resources": [
+        "icons/icon-popup.png",
+        "images/icon-flixmate.png",
+        "extras/js/*",
+        "extras/css/*"
+    ],
+    "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'"
+}

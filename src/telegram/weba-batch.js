@@ -1,0 +1,501 @@
+/**
+ * Telegram Media Downloader — WebA (/a/) Floating Multi-Select & Context Menu Module
+ *
+ * 1. Detects selected messages on WebA reliably (class + checkbox + select-control fallbacks)
+ * 2. Shows a floating glass "Download Selected (N)" bar directly on the main HTML whenever
+ *    1+ media messages are selected (no dependency on WebA's hashed toolbar classes)
+ * 3. Also injects "Download" / "Download Selected (N)" into WebA's #portals context menu
+ * 4. Resolves direct DOM/progressive URLs or briefly opens #MediaViewer per unloaded item,
+ *    routing everything into content.js's shared floating Downloads queue
+ */
+(function () {
+  "use strict";
+
+  const INIT_GUARD = Symbol.for("tel-downloader:weba-batch-initialized");
+  if (window[INIT_GUARD]) return;
+  window[INIT_GUARD] = true;
+
+  const bridge = window[Symbol.for("tel-downloader:bridge")];
+  if (!bridge || !bridge.isWebA) return;
+
+  const logger = bridge.logger || {
+    info: (msg) => console.log("[Tel Download WebA]", msg),
+    error: (msg) => console.error("[Tel Download WebA]", msg),
+  };
+
+  const NATIVE_DOWNLOAD_LABELS = new Set([
+    "download",
+    "save",
+    "save as",
+    "save as...",
+    "save to downloads",
+    "下载",
+    "下載",
+    "保存",
+    "скачать",
+    "сохранить",
+  ]);
+
+  const DOWNLOAD_SVG =
+    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></svg>';
+
+  let lastContextMessage = null;
+  let lastContextAt = 0;
+  let batchRunning = false;
+  let batchStatusText = "";
+  let floatingBarEl = null;
+  let floatingBtnEl = null;
+
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  const getMessageId = (el) =>
+    el?.getAttribute?.("data-message-id") ||
+    el?.id?.replace(/^message-?/i, "") ||
+    "";
+
+  const findMessageElement = (node) =>
+    node?.closest?.('[data-message-id], .Message, .message-list-item') || null;
+
+  const getSelectedMessages = () => {
+    const found = new Set();
+
+    // Strategy 1: Standard WebA selection classes
+    for (const el of document.querySelectorAll(
+      '.Message.is-selected, [data-message-id].is-selected, [data-message-id].selected, .message-list-item.is-selected'
+    )) {
+      const msg = findMessageElement(el) || el;
+      if (msg) found.add(msg);
+    }
+
+    // Strategy 2: Checked select-control checkboxes or active select indicators inside messages
+    for (const ctrl of document.querySelectorAll(
+      '.message-select-control input:checked, .Message input[type="checkbox"]:checked, [data-message-id] input[type="checkbox"]:checked, .message-select-control.is-selected, .message-select-control .icon-select'
+    )) {
+      const msg = findMessageElement(ctrl);
+      if (msg) found.add(msg);
+    }
+
+    // Dedupe by data-message-id and preserve DOM order
+    const seenIds = new Set();
+    const out = [];
+    for (const el of found) {
+      const id = getMessageId(el);
+      if (id && seenIds.has(id)) continue;
+      if (id) seenIds.add(id);
+      out.push(el);
+    }
+    return out;
+  };
+
+  const isVideoMessage = (el) =>
+    Boolean(
+      el?.querySelector(
+        'video, .Video, .video-duration, .message-media-duration, .message-video, .round-video, .RoundVideo, .icon-play, .icon-large-play, [class*="Video"], [class*="video-duration"]'
+      )
+    );
+
+  const isAudioMessage = (el) =>
+    Boolean(el?.querySelector('audio, .Audio, .Voice, .audio-player, .voice-message'));
+
+  const isDocumentMessage = (el) =>
+    Boolean(el?.querySelector('.File, .Document, .file-icon, .file-icon-container'));
+
+  const isPhotoMessage = (el) => {
+    if (!el) return false;
+    const nodes = el.querySelectorAll(
+      'img.full-media, .Photo img, .AlbumItem img, .media-inner img, .media-inner canvas, .Media img'
+    );
+    for (const node of nodes) {
+      if (node.closest('.Avatar, .emoji, .Sticker, .Reactions, .ReactionButton')) continue;
+      return true;
+    }
+    return false;
+  };
+
+  const hasDownloadableMedia = (el) =>
+    Boolean(el && (isVideoMessage(el) || isPhotoMessage(el) || isAudioMessage(el) || isDocumentMessage(el)));
+
+  const getDirectMediaFromBubble = (el) => {
+    if (!el) return null;
+
+    const video = el.querySelector("video");
+    const videoUrl = bridge.getMediaSource?.(video);
+    if (videoUrl && !videoUrl.startsWith("data:")) {
+      return { kind: "video", url: videoUrl };
+    }
+
+    const audio = el.querySelector("audio");
+    const audioUrl = bridge.getMediaSource?.(audio);
+    if (audioUrl && !audioUrl.startsWith("data:")) {
+      return { kind: "audio", url: audioUrl };
+    }
+
+    if (isDocumentMessage(el)) {
+      const link = el.querySelector('a[download][href], .File a[href^="blob:"]');
+      if (link?.href) {
+        return { kind: "file-link", url: link.href, fileName: link.getAttribute("download") || "" };
+      }
+      return { kind: "document-click", el };
+    }
+
+    if (!isVideoMessage(el) && isPhotoMessage(el)) {
+      const imgs = Array.from(el.querySelectorAll("img.full-media, .Photo img, .media-inner img, .Media img"))
+        .filter((img) => !img.closest(".Avatar, .emoji, .Sticker, .Reactions") && !img.classList.contains("thumbnail"));
+      for (const img of imgs) {
+        const src = bridge.getMediaSource?.(img);
+        if (src && !src.startsWith("data:")) {
+          return { kind: "image", url: src };
+        }
+      }
+    }
+
+    return null;
+  };
+
+  const closeWebAContextMenus = () => {
+    try {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    } catch {}
+  };
+
+  const exitSelectionModeIfNeeded = async () => {
+    const cancelBtn =
+      document.querySelector('.MessageSelectToolbar button[aria-label="Cancel"]') ||
+      document.querySelector('.MessageSelectToolbar .icon-close')?.closest("button") ||
+      document.querySelector('.MessageSelectToolbar button') ||
+      document.querySelector('.SelectModeToolbar button[aria-label="Cancel"]') ||
+      document.querySelector('.SelectModeToolbar .Button.round');
+    if (cancelBtn) {
+      cancelBtn.click();
+      await sleep(180);
+    } else {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+      await sleep(180);
+    }
+  };
+
+  const closeWebAMediaViewer = async () => {
+    const closeBtn =
+      document.querySelector('#MediaViewer .MediaViewerActions button[aria-label="Close"]') ||
+      document.querySelector('#MediaViewer button[title="Close"]') ||
+      document.querySelector('#MediaViewer .icon-close')?.closest("button");
+    if (closeBtn) {
+      closeBtn.click();
+    } else {
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", code: "Escape", bubbles: true }));
+    }
+    for (let i = 0; i < 15; i++) {
+      if (!document.querySelector("#MediaViewer .MediaViewerSlide--active")) break;
+      await sleep(60);
+    }
+  };
+
+  const captureFromMediaViewer = async (msgEl, expectVideo) => {
+    const clickTarget =
+      msgEl.querySelector(".media-inner, .AlbumItem, .Video, .Photo, img.full-media, .round-video, .Media") ||
+      msgEl.querySelector("video, img, canvas");
+    if (!clickTarget) return null;
+
+    const prevSlide = document.querySelector("#MediaViewer .MediaViewerSlide--active");
+    const prevUrl =
+      bridge.getMediaSource?.(prevSlide?.querySelector(".VideoPlayer video, video")) ||
+      bridge.getMediaSource?.(prevSlide?.querySelector(".MediaViewerContent img")) ||
+      "";
+
+    clickTarget.scrollIntoView({ block: "center", behavior: "instant" });
+    await sleep(80);
+    clickTarget.click();
+
+    const deadline = Date.now() + 5000;
+    while (Date.now() < deadline) {
+      const slide = document.querySelector("#MediaViewer .MediaViewerSlide--active");
+      if (slide) {
+        const video = slide.querySelector(".VideoPlayer video, video");
+        const vUrl = bridge.getMediaSource?.(video);
+        if (vUrl && !vUrl.startsWith("data:") && vUrl !== prevUrl) {
+          return { kind: "video", url: vUrl };
+        }
+        if (!expectVideo) {
+          const img = slide.querySelector(".MediaViewerContent img.full-media, .MediaViewerContent > div > img");
+          const iUrl = bridge.getMediaSource?.(img);
+          if (iUrl && !iUrl.startsWith("data:") && iUrl !== prevUrl) {
+            return { kind: "image", url: iUrl };
+          }
+        }
+      }
+      await sleep(120);
+    }
+
+    const slide = document.querySelector("#MediaViewer .MediaViewerSlide--active");
+    if (slide) {
+      const vUrl = bridge.getMediaSource?.(slide.querySelector(".VideoPlayer video, video"));
+      if (vUrl && !vUrl.startsWith("data:")) return { kind: "video", url: vUrl };
+      const iUrl = bridge.getMediaSource?.(slide.querySelector(".MediaViewerContent > div > img, .MediaViewerContent img"));
+      if (iUrl && !iUrl.startsWith("data:")) return { kind: "image", url: iUrl };
+    }
+    return null;
+  };
+
+  const triggerDocumentClick = async (msgEl) => {
+    const fileBtn =
+      msgEl.querySelector(".File .action-icon, .File .file-icon-container, .File, .Document") ||
+      msgEl.querySelector(".icon-download")?.closest("button, div");
+    if (fileBtn) {
+      fileBtn.click();
+      await sleep(250);
+      return true;
+    }
+    return false;
+  };
+
+  const downloadWebAMessages = async (rawElements) => {
+    if (batchRunning) return;
+    const targets = (Array.isArray(rawElements) ? rawElements : [])
+      .filter((el) => el && el.isConnected && hasDownloadableMedia(el));
+    if (!targets.length) return;
+
+    batchRunning = true;
+    batchStatusText = `Preparing 0/${targets.length}…`;
+    syncFloatingSelectionBar();
+
+    let openedViewer = false;
+    try {
+      closeWebAContextMenus();
+      const targetItems = targets.map((el) => ({
+        el,
+        id: getMessageId(el),
+        expectVideo: isVideoMessage(el),
+      }));
+      const needViewerFallback = targetItems.some((t) => !getDirectMediaFromBubble(t.el));
+
+      if (needViewerFallback && getSelectedMessages().length > 0) {
+        await exitSelectionModeIfNeeded();
+      }
+
+      for (let idx = 0; idx < targetItems.length; idx++) {
+        const item = targetItems[idx];
+        batchStatusText = `Queuing ${idx + 1}/${targetItems.length}…`;
+        syncFloatingSelectionBar();
+
+        const msgEl =
+          (item.id && document.querySelector(`[data-message-id="${CSS.escape(item.id)}"]`)) ||
+          item.el;
+        if (!msgEl || !msgEl.isConnected) continue;
+
+        const direct = getDirectMediaFromBubble(msgEl);
+        if (direct) {
+          if (direct.kind === "video") {
+            bridge.tel_download_video?.(direct.url);
+          } else if (direct.kind === "audio") {
+            bridge.tel_download_audio?.(direct.url);
+          } else if (direct.kind === "image") {
+            bridge.tel_download_image?.(direct.url);
+          } else if (direct.kind === "file-link") {
+            try {
+              const res = await fetch(direct.url);
+              if (res.ok) {
+                const blob = await res.blob();
+                await bridge.saveMediaBlob?.(blob, direct.fileName || `telegram_${item.id || Date.now()}.bin`);
+              }
+            } catch {}
+          } else if (direct.kind === "document-click") {
+            await triggerDocumentClick(msgEl);
+          }
+          await sleep(180);
+          continue;
+        }
+
+        const resolved = await captureFromMediaViewer(msgEl, item.expectVideo);
+        openedViewer = true;
+        if (resolved?.url) {
+          if (resolved.kind === "video") bridge.tel_download_video?.(resolved.url);
+          else if (resolved.kind === "image") bridge.tel_download_image?.(resolved.url);
+        }
+        await closeWebAMediaViewer();
+        await sleep(160);
+      }
+
+      if (openedViewer && document.querySelector("#MediaViewer .MediaViewerSlide--active")) {
+        await closeWebAMediaViewer();
+      }
+    } catch (err) {
+      logger.error(`WebA batch download error: ${err?.message || err}`);
+    } finally {
+      batchRunning = false;
+      batchStatusText = "";
+      syncFloatingSelectionBar();
+    }
+  };
+
+  // =========================================================================
+  // 1. FLOATING MAIN-HTML MULTI-SELECT DOWNLOAD BAR (GUARANTEED VISIBLE)
+  // =========================================================================
+
+  const ensureFloatingBar = () => {
+    if (floatingBarEl && floatingBarEl.isConnected) return;
+    floatingBarEl = document.createElement("div");
+    floatingBarEl.id = "tel-weba-floating-bar";
+    floatingBarEl.className = "tel-weba-floating-bar";
+    floatingBarEl.hidden = true;
+
+    floatingBtnEl = document.createElement("button");
+    floatingBtnEl.type = "button";
+    floatingBtnEl.className = "tel-weba-floating-btn";
+    floatingBtnEl.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const latest = getSelectedMessages().filter(hasDownloadableMedia);
+      if (latest.length) downloadWebAMessages(latest);
+    });
+
+    floatingBarEl.appendChild(floatingBtnEl);
+    document.body.appendChild(floatingBarEl);
+  };
+
+  const syncFloatingSelectionBar = () => {
+    if (!document.body) return;
+    ensureFloatingBar();
+
+    if (batchRunning) {
+      floatingBarEl.hidden = false;
+      floatingBtnEl.disabled = true;
+      floatingBtnEl.innerHTML = `${DOWNLOAD_SVG}<span>${batchStatusText || "Queuing…"}</span>`;
+      return;
+    }
+
+    const selected = getSelectedMessages();
+    const downloadable = selected.filter(hasDownloadableMedia);
+
+    if (downloadable.length === 0) {
+      floatingBarEl.hidden = true;
+      return;
+    }
+
+    floatingBarEl.hidden = false;
+    floatingBtnEl.disabled = false;
+    const label =
+      downloadable.length === 1
+        ? "Download Selected (1)"
+        : `Download Selected (${downloadable.length})`;
+    if (floatingBtnEl.dataset.label !== label) {
+      floatingBtnEl.dataset.label = label;
+      floatingBtnEl.innerHTML = `${DOWNLOAD_SVG}<span>${label}</span>`;
+      floatingBtnEl.title = `Download ${downloadable.length} selected media file${downloadable.length === 1 ? "" : "s"}`;
+    }
+  };
+
+  // =========================================================================
+  // 2. RIGHT-CLICK CONTEXT MENU INJECTION (SUPPORTS #portals & ALL MENU SHAPES)
+  // =========================================================================
+
+  document.addEventListener(
+    "contextmenu",
+    (event) => {
+      const target = event.target instanceof Element ? event.target : event.target?.parentElement;
+      const msgEl = findMessageElement(target);
+      if (msgEl) {
+        lastContextMessage = msgEl;
+        lastContextAt = Date.now();
+        // Schedule quick retries after React mounts the portal menu
+        setTimeout(injectContextMenuItem, 40);
+        setTimeout(injectContextMenuItem, 140);
+      }
+    },
+    true
+  );
+
+  const hasNativeDownloadMenuItem = (container) => {
+    for (const item of container.querySelectorAll('.MenuItem:not(.tel-weba-ctx-download), [role="menuitem"]:not(.tel-weba-ctx-download)')) {
+      const text = (item.textContent || "").trim().toLowerCase();
+      if (NATIVE_DOWNLOAD_LABELS.has(text) || item.querySelector(".icon-download")) {
+        const style = getComputedStyle(item);
+        if (style.display !== "none" && style.visibility !== "hidden") return true;
+      }
+    }
+    return false;
+  };
+
+  const injectContextMenuItem = () => {
+    const selected = getSelectedMessages();
+    const downloadableSelected = selected.filter(hasDownloadableMedia);
+    const isMulti = downloadableSelected.length > 1;
+    const singleTarget =
+      !isMulti && lastContextMessage && Date.now() - lastContextAt < 8000 && hasDownloadableMedia(lastContextMessage)
+        ? lastContextMessage
+        : downloadableSelected.length === 1
+          ? downloadableSelected[0]
+          : null;
+
+    if (!isMulti && !singleTarget) return;
+
+    // Find any open menu container inside #portals or document.body that holds MenuItems
+    const menuItems = document.querySelectorAll('#portals .MenuItem, #portals [role="menuitem"], .Menu .MenuItem, [role="menu"] [role="menuitem"]');
+    const containers = new Set();
+    for (const mi of menuItems) {
+      if (mi.classList.contains("tel-weba-ctx-download")) continue;
+      const parent = mi.parentElement;
+      if (parent && parent.offsetParent !== null) containers.add(parent);
+    }
+
+    for (const container of containers) {
+      if (container.querySelector(".tel-weba-ctx-download")) continue;
+      if (!isMulti && hasNativeDownloadMenuItem(container)) continue;
+
+      const menuItem = document.createElement("div");
+      menuItem.className = "MenuItem compact tel-weba-ctx-download";
+      menuItem.setAttribute("role", "menuitem");
+      menuItem.tabIndex = 0;
+
+      const label = isMulti
+        ? `Download Selected (${downloadableSelected.length})`
+        : "Download";
+
+      menuItem.innerHTML = `<i class="icon icon-download tel-weba-ctx-icon" aria-hidden="true"></i><span>${label}</span>`;
+      const onTrigger = (e) => {
+        e.preventDefault();
+        e.stopPropagation();
+        downloadWebAMessages(isMulti ? downloadableSelected : [singleTarget]);
+      };
+      menuItem.addEventListener("click", onTrigger);
+      menuItem.addEventListener("keydown", (e) => {
+        if (e.key === "Enter" || e.key === " ") onTrigger(e);
+      });
+
+      container.prepend(menuItem);
+    }
+  };
+
+  // =========================================================================
+  // OBSERVER LOOP
+  // =========================================================================
+
+  let rafPending = false;
+  const scheduleSync = () => {
+    if (rafPending) return;
+    rafPending = true;
+    requestAnimationFrame(() => {
+      rafPending = false;
+      syncFloatingSelectionBar();
+      injectContextMenuItem();
+    });
+  };
+
+  const observer = new MutationObserver(scheduleSync);
+  if (document.body) {
+    observer.observe(document.body, {
+      childList: true,
+      subtree: true,
+      attributes: true,
+      attributeFilter: ["class", "checked"],
+    });
+  }
+  document.addEventListener("click", scheduleSync, true);
+  setInterval(() => {
+    if (!document.hidden) {
+      syncFloatingSelectionBar();
+      injectContextMenuItem();
+    }
+  }, 800);
+
+  logger.info("WebA floating multi-select & context-menu module initialized.");
+})();

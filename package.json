@@ -1,0 +1,19 @@
+{
+  "name": "lemme-grab-hls",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Universal Chrome/Edge/Firefox media downloader (HLS/MP4, Telegram WebK, and YouTube).",
+  "license": "MIT",
+  "engines": {
+    "node": ">=18"
+  },
+  "scripts": {
+    "check": "node scripts/check.mjs",
+    "build": "node scripts/build.mjs",
+    "build:chrome": "node scripts/build.mjs --target=chrome",
+    "build:firefox": "node scripts/build.mjs --target=firefox",
+    "pack": "node scripts/build.mjs --pack",
+    "clean": "node scripts/build.mjs --clean"
+  }
+}

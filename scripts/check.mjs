@@ -1,0 +1,249 @@
+#!/usr/bin/env node
+/**
+ * Zero-dependency repository sync & integrity checker.
+ *
+ * Checks:
+ *  1. JS syntax (`node --check`) for all `src/*.js` and `scripts/*.mjs`.
+ *  2. Version parity between `manifests/base.json` and `package.json`.
+ *  3. Relative markdown links and `@*.md` imports across repo `.md` files.
+ *  4. `CONTEXT.md` hygiene:
+ *     - No fragile `#L<n>` line-number anchors or `Lines` inventory column.
+ *     - All documented contract symbols still exist in their target files.
+ *     - `## Recent Changes` exists, has 1..8 bullets.
+ *  5. Soft (non-blocking) warning when git commits exist and `src/` or
+ *     `manifests/` changed without updating `CONTEXT.md`.
+ */
+
+import { execFileSync } from "node:child_process";
+import fs from "node:fs";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const SKIP_DIRS = new Set(["node_modules", "dist", "vendor", "_archive", "_templates", "raw"]);
+const MAX_RECENT_CHANGES = 8;
+
+const CONTRACT_SYMBOLS = [
+  ["src/bridge.js", "lgh:bridge-initialized"],
+  ["src/engine.js", "lgh:engine-initialized"],
+  ["src/ui.js", "lgh:ui-initialized"],
+  ["src/ui.js", "lgh-universal-bar-host"],
+  ["src/stream-utils.js", "__LGH_UTILS__"],
+  ["src/embed-extractors.js", "__LGH_EMBEDS__"],
+  ["src/courses/adapters.js", "__LGH_COURSES__"],
+  ["src/muxer.js", "__LGH_MUXER__"],
+  ["src/muxer.js", "remuxTsToMp4"],
+  ["src/muxer.js", "muxFmp4Tracks"],
+  ["src/background.js", "lgh_allowed_domains"],
+  ["src/background.js", "lgh_settings"],
+  ["src/background.js", "lgh_theme"],
+  ["src/popup.js", "lgh_popup_theme"],
+  ["src/background.js", "syncDynamicContentScripts"],
+  ["src/background.js", "injectFrameScripts"],
+  ["src/background.js", "lgh-proxy-stream"],
+  ["src/bridge.js", "lgh-proxy-stream"],
+  ["src/bridge.js", "lgh:main->iso"],
+  ["src/bridge.js", "lgh:iso->main"],
+  ["scripts/build.mjs", "REQUIRED_RUNTIME_FILES"],
+  ["scripts/build.mjs", "MANIFEST_KEY_ORDER"],
+];
+
+const errors = [];
+const warnings = [];
+
+function toPosix(relPath) {
+  return relPath.split(path.sep).join("/");
+}
+
+function readText(relPath) {
+  return fs.readFileSync(path.join(ROOT, relPath), "utf8");
+}
+
+function collectFiles(dir, predicate, out = []) {
+  for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+    if (entry.isDirectory()) {
+      if (entry.name.startsWith(".") || SKIP_DIRS.has(entry.name)) continue;
+      collectFiles(path.join(dir, entry.name), predicate, out);
+    } else if (predicate(entry.name)) {
+      out.push(path.join(dir, entry.name));
+    }
+  }
+  return out;
+}
+
+function linesOutsideFences(text) {
+  const result = [];
+  let fence = null;
+  const lines = text.split(/\r?\n/);
+  for (let i = 0; i < lines.length; i++) {
+    const trimmed = lines[i].trimStart();
+    if (trimmed.startsWith("```") || trimmed.startsWith("~~~")) {
+      const mark = trimmed.slice(0, 3);
+      fence = fence === mark ? null : (fence ?? mark);
+      continue;
+    }
+    if (fence === null) result.push({ line: lines[i], num: i + 1 });
+  }
+  return result;
+}
+
+// 1. JS Syntax check
+const jsFiles = [
+  ...collectFiles(path.join(ROOT, "src"), (name) => name.endsWith(".js"))
+    .map((abs) => path.relative(ROOT, abs)),
+  ...fs.readdirSync(path.join(ROOT, "scripts"))
+    .filter((f) => f.endsWith(".mjs"))
+    .map((f) => path.join("scripts", f)),
+].sort();
+
+for (const rel of jsFiles) {
+  try {
+    execFileSync(process.execPath, ["--check", path.join(ROOT, rel)], { stdio: "pipe" });
+  } catch (err) {
+    const stderr = err.stderr?.toString().trim() || err.message;
+    errors.push(`syntax: ${toPosix(rel)}: ${stderr}`);
+  }
+}
+
+// 2. Version parity
+const manifestPath = path.join(ROOT, "manifests/base.json");
+const pkgPath = path.join(ROOT, "package.json");
+const manifestVersion = JSON.parse(fs.readFileSync(manifestPath, "utf8")).version;
+const pkgVersion = JSON.parse(fs.readFileSync(pkgPath, "utf8")).version;
+if (!manifestVersion || manifestVersion !== pkgVersion) {
+  errors.push(
+    `version: manifests/base.json (${manifestVersion}) !== package.json (${pkgVersion})`
+  );
+}
+
+// 3. Markdown relative links & @*.md imports
+const mdFiles = collectFiles(ROOT, (name) => name.endsWith(".md")).sort();
+const LINK_RE = /\[[^\]]*\]\((<[^>]+>|[^)\s]+)\)/g;
+const IMPORT_RE = /^@(\S+\.md)\s*$/;
+let linksChecked = 0;
+
+for (const absFile of mdFiles) {
+  const relFile = toPosix(path.relative(ROOT, absFile));
+  const raw = fs.readFileSync(absFile, "utf8").replace(/^\uFEFF/, "");
+  for (const { line, num } of linesOutsideFences(raw)) {
+    const imp = IMPORT_RE.exec(line.trim());
+    if (imp && !/^(~|\/|[A-Za-z]:)/.test(imp[1])) {
+      linksChecked++;
+      const target = path.resolve(path.dirname(absFile), imp[1]);
+      if (!fs.existsSync(target)) {
+        errors.push(`link: ${relFile}:${num}: missing ${imp[1]}`);
+      }
+    }
+
+    for (const match of line.matchAll(LINK_RE)) {
+      const targetRaw = match[1].startsWith("<") ? match[1].slice(1, -1) : match[1];
+      if (/^[a-z]+:/i.test(targetRaw) || targetRaw.startsWith("#") || targetRaw.includes("{")) {
+        continue;
+      }
+      linksChecked++;
+      const targetPathPart = decodeURIComponent(targetRaw.split("#")[0]);
+      const target = path.resolve(path.dirname(absFile), targetPathPart);
+      if (!fs.existsSync(target)) {
+        errors.push(`link: ${relFile}:${num}: missing ${targetRaw}`);
+      }
+    }
+  }
+}
+
+// 4. CONTEXT.md hygiene & contract symbol verification
+const contextText = readText("CONTEXT.md");
+const contextLines = linesOutsideFences(contextText);
+
+for (const { line, num } of contextLines) {
+  if (/#L\d+\b/.test(line)) {
+    errors.push(`context: CONTEXT.md:${num}: avoid fragile #L line-number anchor (${line.trim()})`);
+  }
+  if (/^\|\s*File\s*\|\s*Lines\s*\|/i.test(line.trim())) {
+    errors.push(`context: CONTEXT.md:${num}: remove fragile Lines column from File Inventory`);
+  }
+}
+
+for (const [relFile, symbol] of CONTRACT_SYMBOLS) {
+  const full = path.join(ROOT, relFile);
+  if (!fs.existsSync(full)) {
+    errors.push(`symbol: missing file ${relFile} (referenced for "${symbol}")`);
+    continue;
+  }
+  const content = fs.readFileSync(full, "utf8");
+  if (!content.includes(symbol)) {
+    errors.push(`symbol: "${symbol}" not found in ${relFile}`);
+  }
+}
+
+// Validate ## Recent Changes section
+const recentHeadingMatch = /^##\s+Recent Changes\s*$/m.exec(contextText);
+if (!recentHeadingMatch) {
+  errors.push('context: CONTEXT.md is missing "## Recent Changes" section');
+} else {
+  const afterHeading = contextText.slice(recentHeadingMatch.index + recentHeadingMatch[0].length);
+  const nextSectionIdx = afterHeading.search(/^##\s+/m);
+  const sectionBody = nextSectionIdx === -1 ? afterHeading : afterHeading.slice(0, nextSectionIdx);
+  const bullets = sectionBody.split(/\r?\n/).filter((l) => /^\s*-\s+\S/.test(l));
+  if (bullets.length === 0) {
+    errors.push('context: CONTEXT.md "## Recent Changes" must contain at least 1 bullet');
+  } else if (bullets.length > MAX_RECENT_CHANGES) {
+    errors.push(
+      `context: CONTEXT.md "## Recent Changes" has ${bullets.length} bullets (max ${MAX_RECENT_CHANGES}); prune older entries`
+    );
+  }
+}
+
+// 5. Soft git-diff reminder (only when git repo has at least one commit)
+function runGit(args) {
+  return execFileSync("git", args, {
+    cwd: ROOT,
+    stdio: ["ignore", "pipe", "ignore"],
+    encoding: "utf8",
+  }).trim();
+}
+
+try {
+  runGit(["rev-parse", "--verify", "HEAD"]);
+  const statusOut = runGit(["status", "--porcelain"]);
+  let changed = [];
+  if (statusOut) {
+    changed = statusOut
+      .split(/\r?\n/)
+      .filter(Boolean)
+      .map((l) => l.slice(3).trim().replace(/^"|"$/g, ""));
+  } else {
+    try {
+      const diffOut = runGit(["diff", "--name-only", "HEAD~1", "HEAD"]);
+      changed = diffOut ? diffOut.split(/\r?\n/).filter(Boolean) : [];
+    } catch {
+      // Single-commit repo — nothing to compare against HEAD~1
+    }
+  }
+  const touchesCode = changed.some(
+    (p) => p.startsWith("src/") || p.startsWith("manifests/")
+  );
+  const touchesContext = changed.includes("CONTEXT.md");
+  if (touchesCode && !touchesContext) {
+    warnings.push(
+      'git: src/ or manifests/ changed without updating CONTEXT.md ("## Recent Changes" / contracts)'
+    );
+  }
+} catch {
+  // No git repo or no commits yet — skip silently
+}
+
+for (const w of warnings) {
+  console.warn(`[warn] ${w}`);
+}
+
+if (errors.length > 0) {
+  for (const e of errors) {
+    console.error(`[error] ${e}`);
+  }
+  console.error(`\nCheck failed: ${errors.length} error(s), ${warnings.length} warning(s).`);
+  process.exit(1);
+}
+
+console.log(
+  `Check passed: ${jsFiles.length} JS files, v${manifestVersion} parity, ${mdFiles.length} md files (${linksChecked} links), ${CONTRACT_SYMBOLS.length} symbols, ${warnings.length} warning(s).`
+);

@@ -1,0 +1,104 @@
+{
+  "manifest_version": 2,
+  "description": "Universal Chrome/Edge/Firefox media downloader: opt-in HLS/MP4 prefetcher & TS-to-MP4 remuxer, Telegram WebK downloader, and YouTube Downloader.",
+  "browser_specific_settings": {
+    "gecko": {
+      "id": "lemme-grab-hls@lemme-grab-hls.local",
+      "strict_min_version": "128.0"
+    }
+  },
+  "permissions": [
+    "storage",
+    "unlimitedStorage",
+    "scripting",
+    "webNavigation",
+    "declarativeNetRequest",
+    "tabs",
+    "activeTab",
+    "alarms",
+    "downloads",
+    "downloads.open",
+    "webRequest",
+    "<all_urls>"
+  ],
+  "web_accessible_resources": [
+    "icons/icon-popup.png",
+    "images/icon-flixmate.png",
+    "extras/js/*",
+    "extras/css/*"
+  ],
+  "content_security_policy": "script-src 'self' 'unsafe-eval'; object-src 'self'",
+  "background": {
+    "scripts": [
+      "firefox-chrome-shim.js",
+      "background.js",
+      "js/vendor/runtime.js",
+      "js/vendor/all.js",
+      "js/vendor/background.js",
+      "js/background.js"
+    ]
+  },
+  "browser_action": {
+    "default_title": "Lemme Grab HLS",
+    "default_popup": "popup.html",
+    "default_icon": {
+      "16": "icons/icon16.png",
+      "48": "icons/icon48.png",
+      "128": "icons/icon128.png"
+    }
+  },
+  "content_scripts": [
+    {
+      "matches": [
+        "https://web.telegram.org/*",
+        "https://webk.telegram.org/*",
+        "https://webz.telegram.org/*"
+      ],
+      "js": [
+        "telegram/theme-bridge.js"
+      ],
+      "world": "ISOLATED",
+      "run_at": "document_start",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "https://web.telegram.org/*",
+        "https://webk.telegram.org/*",
+        "https://webz.telegram.org/*"
+      ],
+      "css": [
+        "telegram/styles.css"
+      ],
+      "js": [
+        "telegram/content.js",
+        "telegram/webk-batch.js",
+        "telegram/weba-batch.js"
+      ],
+      "world": "MAIN",
+      "run_at": "document_end",
+      "all_frames": false
+    },
+    {
+      "matches": [
+        "*://*.youtube.com/*"
+      ],
+      "exclude_matches": [
+        "*://*.youtube.com/embed/*",
+        "*://accounts.youtube.com/*"
+      ],
+      "css": [
+        "css/content/youtube.css"
+      ],
+      "js": [
+        "firefox-chrome-shim.js",
+        "js/vendor/runtime.js",
+        "js/vendor/all.js",
+        "js/vendor/page.js",
+        "js/vendor/download.js",
+        "js/content/youtube.js"
+      ],
+      "run_at": "document_end"
+    }
+  ]
+}
