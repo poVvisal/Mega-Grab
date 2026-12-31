@@ -93,6 +93,8 @@
   const DEFAULT_SETTINGS = {
     prefetchEnabled: true,
     remuxMp4: true,
+    downloadSubtitles: true,
+    organizeFolders: true,
   };
 
   const SCRIPT_IDS = ["lgh-isolated", "lgh-main"];
@@ -119,6 +121,86 @@
 
   // Per-tab ephemeral state: tabId -> { topUrl, allowed, streams: Map, tasks: Map }
   const tabRegistry = new Map();
+
+  // Short-lived download route registry for zero-copy mega-grab/{video,audio,docs}/ sorting
+  const pendingDownloadRoutes = [];
+  const ROUTE_TTL_MS = 45000;
+
+  function inferMediaFolder(folderHint, fileName = "", mime = "") {
+    if (folderHint === "video" || folderHint === "audio" || folderHint === "docs") {
+      return folderHint;
+    }
+    if (folderHint === "image" || folderHint === "photo" || folderHint === "document" || folderHint === "file") {
+      return "docs";
+    }
+    const lowerName = String(fileName || "").toLowerCase();
+    const lowerMime = String(mime || "").toLowerCase();
+    if (/\.(?:mp4|m4v|webm|mov|mkv|ts|avi|3gp|vtt|srt)$/.test(lowerName) || lowerMime.startsWith("video/")) {
+      return "video";
+    }
+    if (/\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName) || lowerMime.startsWith("audio/")) {
+      return "audio";
+    }
+    return "docs";
+  }
+
+  function registerDownloadRoute({ url = "", fileName = "", folder = "" } = {}) {
+    const now = Date.now();
+    for (let i = pendingDownloadRoutes.length - 1; i >= 0; i--) {
+      if (now - pendingDownloadRoutes[i].createdAt > ROUTE_TTL_MS) {
+        pendingDownloadRoutes.splice(i, 1);
+      }
+    }
+    const resolvedFolder = inferMediaFolder(folder, fileName);
+    pendingDownloadRoutes.push({
+      url: String(url || ""),
+      fileName: String(fileName || ""),
+      folder: resolvedFolder,
+      createdAt: now,
+    });
+    if (pendingDownloadRoutes.length > 80) {
+      pendingDownloadRoutes.splice(0, pendingDownloadRoutes.length - 80);
+    }
+  }
+
+  function consumeDownloadRoute(item) {
+    const now = Date.now();
+    const itemUrl = String(item?.url || "");
+    const itemBase = String(item?.filename || "").split(/[\\/]/).pop() || "";
+
+    // Match by exact blob/resource URL first (collision-free for concurrent batch downloads)
+    if (itemUrl) {
+      const idx = pendingDownloadRoutes.findIndex(
+        (r) => r.url && r.url === itemUrl && now - r.createdAt <= ROUTE_TTL_MS
+      );
+      if (idx >= 0) return pendingDownloadRoutes.splice(idx, 1)[0];
+    }
+
+    // Secondary match by exact basename
+    if (itemBase) {
+      const idx = pendingDownloadRoutes.findIndex(
+        (r) => r.fileName && r.fileName === itemBase && now - r.createdAt <= ROUTE_TTL_MS
+      );
+      if (idx >= 0) return pendingDownloadRoutes.splice(idx, 1)[0];
+    }
+
+    return null;
+  }
+
+  if (api.downloads?.onDeterminingFilename?.addListener) {
+    api.downloads.onDeterminingFilename.addListener((item, suggest) => {
+      const route = consumeDownloadRoute(item);
+      if (!route || !cachedSettings.organizeFolders) return;
+
+      const rawBase = (item.filename || route.fileName || "download").split(/[\\/]/).pop() || "download";
+      const safeLeaf = rawBase.replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, "_").replace(/^\.+/, "") || "download";
+      const folder = inferMediaFolder(route.folder, safeLeaf, item.mime);
+      suggest({
+        filename: `mega-grab/${folder}/${safeLeaf}`,
+        conflictAction: "uniquify",
+      });
+    });
+  }
 
   // Dynamic DNR session rule ID allocator (10000..899999)
   let nextDnrRuleId = 10000;
@@ -230,6 +312,8 @@
             cachedSettings = {
               prefetchEnabled: stored[STORAGE_KEYS.SETTINGS].prefetchEnabled !== false,
               remuxMp4: stored[STORAGE_KEYS.SETTINGS].remuxMp4 !== false,
+              downloadSubtitles: stored[STORAGE_KEYS.SETTINGS].downloadSubtitles !== false,
+              organizeFolders: stored[STORAGE_KEYS.SETTINGS].organizeFolders !== false,
             };
           }
           if (stored?.[STORAGE_KEYS.THEME] === "light" || stored?.[STORAGE_KEYS.THEME] === "dark") {
@@ -277,7 +361,7 @@
           {
             id: "lgh-main",
             matches,
-            js: ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "ui.js"],
+            js: ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"],
             world: "MAIN",
             runAt: "document_start",
             allFrames: true,
@@ -334,6 +418,8 @@
       cachedSettings = {
         prefetchEnabled: next?.prefetchEnabled !== false,
         remuxMp4: next?.remuxMp4 !== false,
+        downloadSubtitles: next?.downloadSubtitles !== false,
+        organizeFolders: next?.organizeFolders !== false,
       };
     }
     if (changes[STORAGE_KEYS.THEME]) {
@@ -402,7 +488,7 @@
       await api.scripting.executeScript({
         target: { tabId, frameIds: [frameId] },
         files: isTop
-          ? ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "ui.js"]
+          ? ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"]
           : ["stream-utils.js", "embed-extractors.js", "muxer.js", "engine.js"],
         world: "MAIN",
         injectImmediately: true,
@@ -504,7 +590,7 @@
       const text = total > 0 ? String(total) : "";
       lghSetBadgeText({ tabId, text })?.catch?.(() => {});
       if (total > 0 && lghSetBadgeBg) {
-        lghSetBadgeBg({ tabId, color: "#2a6f4e" })?.catch?.(() => {});
+        lghSetBadgeBg({ tabId, color: "#2563eb" })?.catch?.(() => {});
       }
     } catch {}
   }
@@ -877,7 +963,7 @@
         return;
       }
 
-      // 4. Dismiss / clear finished task(s) from top UI
+      // 4. Dismiss / clear finished task(s) from top UI or popup
       if (msg.type === "lgh:task-dismiss") {
         const tabId = sender.tab?.id ?? msg.tabId ?? -1;
         if (tabId >= 0) {
@@ -889,6 +975,9 @@
           } else if (msg.taskId) {
             entry.tasks.delete(msg.taskId);
           }
+          const tasks = serializeTasks(entry);
+          notifyTopFrame(tabId, { type: "lgh:tasks-changed", tasks });
+          notifyPopup({ type: "lgh:popup-tasks-changed", tabId, tasks });
         }
         sendResponse({ ok: true });
         return;
@@ -971,7 +1060,7 @@
         return;
       }
 
-      // 6c. Pause / Resume running download -> routed to owning frameId
+      // 6c. Pause / Resume running download(s) -> routed to owning frameId
       if (msg.type === "lgh:pause-download" || msg.type === "lgh:resume-download") {
         const tabId = msg.tabId ?? sender.tab?.id ?? -1;
         if (tabId >= 0 && msg.taskId) {
@@ -988,6 +1077,26 @@
               { frameId: targetFrameId }
             );
           } catch {}
+        }
+        sendResponse({ ok: true });
+        return;
+      }
+
+      if (msg.type === "lgh:pause-all" || msg.type === "lgh:resume-all") {
+        const tabId = msg.tabId ?? sender.tab?.id ?? -1;
+        if (tabId >= 0) {
+          const entry = getOrCreateTabEntry(tabId);
+          const wantPause = msg.type === "lgh:pause-all";
+          for (const task of entry.tasks.values()) {
+            if (task.finished) continue;
+            if (wantPause && (task.state === "downloading" || task.state === "preparing" || task.state === "queued")) {
+              const targetFrameId = typeof task.ownerFrameId === "number" ? task.ownerFrameId : 0;
+              api.tabs.sendMessage(tabId, { type: "lgh:exec-pause", taskId: task.taskId }, { frameId: targetFrameId })?.catch?.(() => {});
+            } else if (!wantPause && task.state === "paused") {
+              const targetFrameId = typeof task.ownerFrameId === "number" ? task.ownerFrameId : 0;
+              api.tabs.sendMessage(tabId, { type: "lgh:exec-resume", taskId: task.taskId }, { frameId: targetFrameId })?.catch?.(() => {});
+            }
+          }
         }
         sendResponse({ ok: true });
         return;
@@ -1067,14 +1176,36 @@
         return;
       }
 
-      // 9. Popup settings update (RAM Prefetch / Auto-MP4 Remux)
+      // 9. Settings update (RAM Prefetch / Auto-MP4 Remux / Download Subtitles / Folder Sorting)
       if (msg.type === "lgh:popup-set-settings") {
+        const patch = msg.settings || {};
         cachedSettings = {
-          prefetchEnabled: msg.settings?.prefetchEnabled !== false,
-          remuxMp4: msg.settings?.remuxMp4 !== false,
+          prefetchEnabled: Object.hasOwn(patch, "prefetchEnabled")
+            ? patch.prefetchEnabled !== false
+            : cachedSettings.prefetchEnabled,
+          remuxMp4: Object.hasOwn(patch, "remuxMp4")
+            ? patch.remuxMp4 !== false
+            : cachedSettings.remuxMp4,
+          downloadSubtitles: Object.hasOwn(patch, "downloadSubtitles")
+            ? patch.downloadSubtitles !== false
+            : cachedSettings.downloadSubtitles,
+          organizeFolders: Object.hasOwn(patch, "organizeFolders")
+            ? patch.organizeFolders !== false
+            : cachedSettings.organizeFolders,
         };
         await api.storage.local.set({ [STORAGE_KEYS.SETTINGS]: cachedSettings });
         sendResponse({ ok: true, settings: cachedSettings });
+        return;
+      }
+
+      // 10. Register upcoming blob/file download route for mega-grab/{video,audio,docs}/ sorting
+      if (msg.type === "lgh:register-download-route") {
+        registerDownloadRoute({
+          url: msg.url || "",
+          fileName: msg.fileName || "",
+          folder: msg.folder || "",
+        });
+        sendResponse({ ok: true, organizeFolders: cachedSettings.organizeFolders });
         return;
       }
 

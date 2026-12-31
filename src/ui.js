@@ -2,9 +2,8 @@
  * Lemme Grab HLS — Universal Player Bar UI (Top Frame Shadow DOM)
  *
  * Runs only in the top-level window (window.self === window.top) inside an
- * open Shadow DOM. Docks a responsive frosted-glass player bar directly below
- * the active video/iframe player (or bottom-center fallback), and collapses to
- * a 1-click frosted corner pill when dismissed.
+ * open Shadow DOM. Consumes window.__LGH_UI__ (shared tokens, Lucide icons,
+ * formatters, metrics tracker, and WAI-ARIA primitives).
  */
 
 (function () {
@@ -16,36 +15,43 @@
   if (window[INIT_GUARD]) return;
   window[INIT_GUARD] = true;
 
+  const UI = window.__LGH_UI__;
+  if (!UI) return;
+
+  const {
+    SHADOW_TOKENS_CSS,
+    STATE_LABELS,
+    lucideIcon,
+    getSystemTheme,
+    formatBytes,
+    formatClock,
+    estimateStreamBytes,
+    getStreamCategory,
+    isBelowMinSize,
+    pickDefaultSubtitleIndex,
+    sortStreamsByPriority,
+    createTaskMetricsTracker,
+    createSegmentedTabs,
+    createToastController,
+    bindDismissablePopover,
+  } = UI;
+
   const CH_TO_ISOLATED = "lgh:main->iso";
   const CH_TO_MAIN = "lgh:iso->main";
-  const SPEED_EWMA_ALPHA = 0.28;
   const LOCAL_VARIANTS_KEY = "lgh_selected_variants";
 
-  const integerFormat = new Intl.NumberFormat("en", { maximumFractionDigits: 0 });
-  const decimalFormat = new Intl.NumberFormat("en", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
-
-  const STATE_LABELS = {
-    preparing: "Preparing",
-    queued: "Queued",
-    paused: "Paused",
-    downloading: "Downloading",
-    remuxing: "Remuxing MP4",
-    saving: "Saving",
-    completed: "Saved",
-    failed: "Failed",
-    cancelled: "Cancelled",
-  };
-
   let frameAllowed = false;
-  let currentTheme =
-    window.matchMedia?.("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  let currentTheme = getSystemTheme();
+  let settings = { prefetchEnabled: true, remuxMp4: true, downloadSubtitles: true };
 
   let streams = [];
   const tasks = new Map();
   const knownTaskIds = new Set();
-  const taskMetrics = new Map();
+  const metricsTracker = createTaskMetricsTracker();
   const selectedVariants = new Map();
+  const subOverrides = new Map();
   const taskCardRefs = new Map();
+  const resolvedStreamTitles = new Map();
 
   try {
     const raw = localStorage.getItem(LOCAL_VARIANTS_KEY);
@@ -68,15 +74,10 @@
   let openMenu = null; // null | "downloads" | "looper"
   let renderedMenu = null;
   let lastStreamsSignature = "";
-  let activeCategoryFilter = "all"; // "all" | "video" | "audio" | "file"
+  let activeCategoryFilter = "all";
   let showSmallMedia = false;
   let cinemaActive = false;
   let looperState = { active: false, from: 0, to: 10 };
-  let toastTimer = null;
-
-  const MIN_VIDEO_BYTES = 10 * 1024 * 1024;
-  const MIN_AUDIO_BYTES = 4 * 1024 * 1024;
-  const resolvedStreamTitles = new Map(); // streamKey -> top-page active lesson title snapshot
 
   let hostEl = null;
   let shadow = null;
@@ -84,9 +85,11 @@
   let barEl = null;
   let dropdownEl = null;
   let toastEl = null;
+  let toastCtrl = null;
   let restorePillEl = null;
   let tasksSectionEl = null;
   let tasksHeadingEl = null;
+  let tasksBulkEl = null;
   let tasksListEl = null;
   let streamsHeadingEl = null;
   let streamsToolbarEl = null;
@@ -97,62 +100,8 @@
     window.postMessage({ __lghChannel: CH_TO_ISOLATED, type, detail }, "*");
   }
 
-  function formatBytes(bytes) {
-    if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
-    const units = ["B", "KB", "MB", "GB", "TB"];
-    const idx = Math.min(Math.floor(Math.log(Math.max(bytes, 1)) / Math.log(1024)), units.length - 1);
-    return `${(idx ? decimalFormat : integerFormat).format(bytes / (1024 ** idx))} ${units[idx]}`;
-  }
-
-  function formatEta(totalSeconds) {
-    if (!Number.isFinite(totalSeconds) || totalSeconds <= 0) return "";
-    const s = Math.ceil(totalSeconds);
-    const hrs = Math.floor(s / 3600);
-    const mins = Math.floor((s % 3600) / 60);
-    const secs = s % 60;
-    if (hrs > 0) return `${hrs}h ${String(mins).padStart(2, "0")}m ${String(secs).padStart(2, "0")}s`;
-    if (mins > 0) return `${mins}m ${String(secs).padStart(2, "0")}s`;
-    return `${secs}s`;
-  }
-
-  function formatClock(totalSeconds) {
-    const s = Math.max(0, Math.floor(Number(totalSeconds) || 0));
-    const hrs = Math.floor(s / 3600);
-    const mins = Math.floor((s % 3600) / 60);
-    const secs = s % 60;
-    if (hrs > 0) return `${hrs}:${String(mins).padStart(2, "0")}:${String(secs).padStart(2, "0")}`;
-    return `${mins}:${String(secs).padStart(2, "0")}`;
-  }
-
-  function estimateStreamBytes(stream, variantId) {
-    if (!stream) return 0;
-    const v = (stream.variants || []).find((x) => x.id === variantId) || stream.variants?.[0];
-    if (v?.estimatedBytes > 0) return v.estimatedBytes;
-    if (stream.estimatedBytes > 0) return stream.estimatedBytes;
-    if (!stream.durationSec || stream.durationSec <= 0) return 0;
-    if (!v?.bandwidth || v.bandwidth <= 0) return 0;
-    return Math.round((v.bandwidth * stream.durationSec) / 8);
-  }
-
-  function getStreamCategory(stream) {
-    if (stream?.mediaCategory) return stream.mediaCategory;
-    if (stream?.kind === "attachment") return "file";
-    return "video";
-  }
-
-  function isBelowMinSize(stream) {
-    const cat = getStreamCategory(stream);
-    if (cat === "file") return false;
-    if (Number(stream?.durationSec) > 30) return false; // Always allow videos over 30s
-    const est = estimateStreamBytes(stream, stream.defaultVariantId || null);
-    if (!est || est <= 0) return false;
-    if (cat === "audio") return est < MIN_AUDIO_BYTES;
-    return est < MIN_VIDEO_BYTES;
-  }
-
   function detectTopPageLessonTitle() {
     try {
-      // Check active course sidebar items & lesson headings first
       const selectors = [
         '[aria-current="page"]',
         '[aria-selected="true"]',
@@ -166,7 +115,6 @@
         for (const el of nodes) {
           const r = el.getBoundingClientRect();
           if (r.width === 0 || r.height === 0) continue;
-          // Strip trailing timestamps like "00:56" or "03:53" from sidebar lesson rows
           const raw = (el.textContent || "")
             .replace(/\b\d{1,2}:\d{2}(?::\d{2})?\b/g, "")
             .replace(/\s+/g, " ")
@@ -196,220 +144,31 @@
     return stream?.label || stream?.format || "Stream";
   }
 
-  function pickDefaultSubtitleIndex(subtitles) {
-    if (!Array.isArray(subtitles) || subtitles.length === 0) return -1;
-    const engIdx = subtitles.findIndex((sub) => {
-      const lang = String(sub?.lang || "").toLowerCase();
-      const label = String(sub?.label || "").toLowerCase();
-      return lang === "en" || lang.startsWith("en-") || lang.startsWith("en_") || lang === "eng" || /\b(english|eng)\b/.test(label);
-    });
-    return engIdx >= 0 ? engIdx : 0;
-  }
-
-  function sortStreamsByPriority(list) {
-    const order = { video: 0, audio: 1, file: 2 };
-    return list.slice().sort((a, b) => {
-      const ca = order[getStreamCategory(a)] ?? 9;
-      const cb = order[getStreamCategory(b)] ?? 9;
-      if (ca !== cb) return ca - cb;
-      if (ca === 0) {
-        const aIsHls = a.kind === "hls" ? 1 : 0;
-        const bIsHls = b.kind === "hls" ? 1 : 0;
-        if (aIsHls !== bIsHls) return bIsHls - aIsHls;
-        const aEst = estimateStreamBytes(a, a.defaultVariantId);
-        const bEst = estimateStreamBytes(b, b.defaultVariantId);
-        if (aEst !== bEst) return bEst - aEst;
-        return (b.durationSec || 0) - (a.durationSec || 0);
-      }
-      return (b.updatedAt || 0) - (a.updatedAt || 0);
-    });
-  }
-
-  function computeTaskStats(task) {
-    const received = Number(task.received) || 0;
-    const total = Number(task.total) || 0;
-    const doneSegs = Number(task.doneSegs) || 0;
-    const totalSegs = Number(task.totalSegs) || 0;
-
-    let estTotal = total;
-    let isEst = false;
-    if (!estTotal && totalSegs > 0 && doneSegs >= 2 && received > 0) {
-      estTotal = Math.round((received / doneSegs) * totalSegs);
-      isEst = true;
-    }
-
-    const sizeStr = estTotal > 0
-      ? `${formatBytes(received)} / ${isEst ? "~" : ""}${formatBytes(estTotal)}`
-      : formatBytes(received);
-
-    let pct = 0;
-    if (task.state === "completed") {
-      pct = 100;
-    } else if (task.state === "remuxing") {
-      pct = 94;
-    } else if (task.state === "saving") {
-      pct = 98;
-    } else if (total > 0) {
-      pct = Math.min(99, Math.round((received / total) * 100));
-    } else if (totalSegs > 0) {
-      pct = Math.min(92, Math.round((doneSegs / totalSegs) * 92));
-    }
-
-    const now = performance.now();
-    let m = taskMetrics.get(task.taskId);
-    if (!m) {
-      m = { lastBytes: received, lastAt: now, ewmaBps: 0 };
-      taskMetrics.set(task.taskId, m);
-    }
-    const dt = (now - m.lastAt) / 1000;
-    const db = received - m.lastBytes;
-    if (dt >= 0.35 && db >= 0) {
-      const inst = db / dt;
-      m.ewmaBps = m.ewmaBps > 0 ? SPEED_EWMA_ALPHA * inst + (1 - SPEED_EWMA_ALPHA) * m.ewmaBps : inst;
-      m.lastBytes = received;
-      m.lastAt = now;
-    }
-
-    const bps = m.ewmaBps;
-    const speedStr = bps >= 1024 ? `${formatBytes(bps)}/s` : "";
-    let etaStr = "";
-    if (!task.finished && task.state !== "paused" && bps >= 1024 && estTotal > received) {
-      etaStr = formatEta((estTotal - received) / bps);
-    }
-
-    let stageIdx = 0;
-    if (task.state === "remuxing") stageIdx = 1;
-    else if (task.state === "saving" || task.state === "completed") stageIdx = 2;
-
-    return { pct, received, doneSegs, totalSegs, speedStr, etaStr, sizeStr, stageIdx };
-  }
-
-  // Inline SVG Icons
-  const ICON_DOWNLOAD = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>`;
-  const ICON_CAMERA = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"/><circle cx="12" cy="13" r="4"/></svg>`;
-  const ICON_MOON = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>`;
-  const ICON_PIP = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="3" width="20" height="14" rx="2"/><rect x="12" y="10" width="8" height="6" rx="1" fill="currentColor"/></svg>`;
-  const ICON_REPEAT = `<svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="17 1 21 5 17 9"/><path d="M3 11V9a4 4 0 0 1 4-4h14"/><polyline points="7 23 3 19 7 15"/><path d="M21 13v2a4 4 0 0 1-4 4H3"/></svg>`;
-  const ICON_CLOSE = `<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>`;
-  const ICON_CHECK = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"/></svg>`;
-  const ICON_ALERT = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="10"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>`;
-  const ICON_RETRY = `<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>`;
-
   const BAR_CSS = `
+    ${SHADOW_TOKENS_CSS}
+
     :host {
       all: initial;
       position: fixed;
       inset: 0;
       pointer-events: none;
       z-index: 2147483646;
-      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-      --font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-
-      --glass-bg: rgba(255, 255, 255, 0.78);
-      --glass-bg-elevated: rgba(255, 255, 255, 0.9);
-      --glass-bg-solid: #ffffff;
-      --glass-border: rgba(0, 0, 0, 0.09);
-      --glass-rim: linear-gradient(
-        135deg,
-        rgba(255, 255, 255, 0.92),
-        rgba(255, 255, 255, 0.08) 42%,
-        rgba(255, 255, 255, 0.02) 64%,
-        rgba(255, 255, 255, 0.45)
-      );
-      --glass-shadow:
-        0 10px 30px rgba(15, 23, 42, 0.12),
-        0 2px 6px rgba(15, 23, 42, 0.06),
-        inset 0 1px 0 rgba(255, 255, 255, 0.9),
-        inset 0 -1px 0 rgba(15, 23, 42, 0.05);
-
-      --surface-subtle: rgba(118, 118, 128, 0.1);
-      --surface-hover: rgba(118, 118, 128, 0.16);
-      --pill-active-bg: #ffffff;
-      --pill-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.1);
-      --border: rgba(60, 60, 67, 0.12);
-      --border-hi: rgba(60, 60, 67, 0.24);
-      --text: #1d1d1f;
-      --body: #3a3a3c;
-      --muted: #6e6e73;
-      --cta-bg: #007aff;
-      --cta-hi: #0066d6;
-      --cta-fg: #ffffff;
-      --accent: #007aff;
-      --ok: #248a3d;
-      --danger: #d70015;
-      --ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-      --grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
+      color-scheme: light;
+      font-family: var(--lgh-font-sans);
+      -webkit-font-smoothing: antialiased;
     }
-
     :host([data-theme="dark"]) {
-      --glass-bg: rgba(30, 30, 34, 0.8);
-      --glass-bg-elevated: rgba(38, 38, 42, 0.9);
-      --glass-bg-solid: #1c1c1e;
-      --glass-border: rgba(255, 255, 255, 0.13);
-      --glass-rim: linear-gradient(
-        135deg,
-        rgba(255, 255, 255, 0.3),
-        rgba(255, 255, 255, 0.02) 42%,
-        rgba(255, 255, 255, 0) 64%,
-        rgba(255, 255, 255, 0.12)
-      );
-      --glass-shadow:
-        0 14px 36px rgba(0, 0, 0, 0.52),
-        0 2px 8px rgba(0, 0, 0, 0.32),
-        inset 0 1px 0 rgba(255, 255, 255, 0.18),
-        inset 0 -1px 0 rgba(0, 0, 0, 0.4);
-
-      --surface-subtle: rgba(118, 118, 128, 0.22);
-      --surface-hover: rgba(118, 118, 128, 0.32);
-      --pill-active-bg: rgba(255, 255, 255, 0.16);
-      --pill-active-shadow: 0 1px 3px rgba(0, 0, 0, 0.28);
-      --border: rgba(255, 255, 255, 0.12);
-      --border-hi: rgba(255, 255, 255, 0.24);
-      --text: #f5f5f7;
-      --body: #d1d1d6;
-      --muted: #98989d;
-      --cta-bg: #0a84ff;
-      --cta-hi: #3399ff;
-      --cta-fg: #ffffff;
-      --accent: #0a84ff;
-      --ok: #30d158;
-      --danger: #ff453a;
+      color-scheme: dark;
     }
 
-    * { box-sizing: border-box; }
+    *, *::before, *::after { box-sizing: border-box; }
     [hidden] { display: none !important; }
 
-    /* Frosted glass surface (never nested inside another frosted surface) */
-    .lgh-glass {
-      position: relative;
-      isolation: isolate;
-      background: var(--glass-bg);
-      backdrop-filter: blur(18px) saturate(170%);
-      -webkit-backdrop-filter: blur(18px) saturate(170%);
-      border: 1px solid var(--glass-border);
-      box-shadow: var(--glass-shadow);
-    }
-    .lgh-glass::before {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      padding: 1px;
-      background: var(--glass-rim);
-      -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-      -webkit-mask-composite: xor;
-      mask-composite: exclude;
-      pointer-events: none;
-    }
-    .lgh-glass::after {
-      content: "";
-      position: absolute;
-      inset: 0;
-      border-radius: inherit;
-      pointer-events: none;
-      opacity: 0.035;
-      mix-blend-mode: overlay;
-      background-image: var(--grain);
+    .lgh-surface {
+      background: var(--lgh-surface);
+      border: 1px solid var(--lgh-border);
+      box-shadow: var(--lgh-shadow-md);
+      color: var(--lgh-ink);
     }
 
     .lgh-cinema {
@@ -419,11 +178,9 @@
       pointer-events: auto;
       z-index: 0;
       opacity: 1;
-      transition: opacity 220ms var(--ease-out);
+      transition: opacity 200ms var(--lgh-ease);
     }
-    @starting-style {
-      .lgh-cinema { opacity: 0; }
-    }
+    @starting-style { .lgh-cinema { opacity: 0; } }
 
     .lgh-bar-wrap {
       position: fixed;
@@ -433,21 +190,19 @@
       flex-direction: column;
       gap: 8px;
       opacity: 1;
-      transition: opacity 180ms var(--ease-out);
+      transition: opacity var(--lgh-dur-base) var(--lgh-ease);
     }
-    @starting-style {
-      .lgh-bar-wrap { opacity: 0; }
-    }
+    @starting-style { .lgh-bar-wrap { opacity: 0; } }
 
     .lgh-bar {
+      position: relative;
       overflow: hidden;
       display: flex;
       align-items: center;
       justify-content: space-between;
       gap: 8px;
-      padding: 5px 10px;
-      color: var(--text);
-      border-radius: 14px;
+      padding: 5px 8px;
+      border-radius: var(--lgh-radius-lg);
       min-height: 46px;
     }
 
@@ -457,91 +212,87 @@
       bottom: 0;
       width: 100%;
       height: 2.5px;
-      background: var(--accent);
+      background: var(--lgh-accent);
       transform-origin: left center;
       transform: scaleX(0);
-      transition: transform 160ms linear;
+      transition: transform 150ms linear;
       pointer-events: none;
-      z-index: 2;
     }
 
     .lgh-group {
       display: flex;
       align-items: center;
-      gap: 5px;
+      gap: 4px;
       min-width: 0;
     }
 
     .lgh-btn {
-      position: relative;
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 6px;
-      height: 36px;
-      min-width: 36px;
-      padding: 0 10px;
-      border: 0;
-      border-radius: 9999px;
+      height: 34px;
+      min-width: 34px;
+      padding: 0 9px;
+      border: 1px solid transparent;
+      border-radius: var(--lgh-radius-md);
       background: transparent;
-      color: var(--text);
-      font-size: 12.5px;
-      font-weight: 550;
+      color: var(--lgh-body);
+      font: 550 var(--lgh-text-sm)/1 var(--lgh-font-sans);
       cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
+      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
     }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-btn:hover { background: var(--surface-hover); }
+      .lgh-btn:hover { background: var(--lgh-surface-subtle); color: var(--lgh-ink); }
     }
     .lgh-btn:active { transform: scale(0.96); }
-    .lgh-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .lgh-btn:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
     .lgh-btn.is-active {
-      background: color-mix(in srgb, var(--accent) 16%, var(--surface-hover));
-      color: var(--accent);
+      background: var(--lgh-accent-soft);
+      border-color: color-mix(in srgb, var(--lgh-accent) 30%, transparent);
+      color: var(--lgh-accent);
     }
 
     .lgh-badge {
       display: inline-flex;
       align-items: center;
       justify-content: center;
-      min-width: 18px;
-      height: 18px;
-      padding: 0 5px;
-      border-radius: 9999px;
-      background: var(--ok);
-      color: #ffffff;
-      font: 700 10.5px/1 var(--font-mono);
+      min-width: 20px;
+      height: 20px;
+      padding: 0 6px;
+      border-radius: var(--lgh-radius-pill);
+      background: var(--lgh-badge-bg);
+      color: var(--lgh-badge-fg);
+      font: 700 var(--lgh-text-xs)/1 var(--lgh-font-mono);
       font-variant-numeric: tabular-nums;
     }
-    :host([data-theme="dark"]) .lgh-badge { color: #0b0d12; }
 
     .lgh-live-pill {
       display: inline-flex;
       align-items: center;
       gap: 6px;
       height: 28px;
-      padding: 0 10px;
-      border: 1px solid var(--border);
-      border-radius: 9999px;
-      background: var(--surface-subtle);
-      color: var(--text);
-      font: 500 11.5px/1 var(--font-mono);
+      padding: 0 9px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-pill);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-ink);
+      font: 500 var(--lgh-text-xs)/1 var(--lgh-font-mono);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      max-width: 260px;
+      max-width: 170px;
       cursor: pointer;
-      transition: background-color 140ms ease, border-color 140ms ease, transform 120ms var(--ease-out);
+      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease;
     }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-live-pill:hover { background: var(--surface-hover); border-color: var(--border-hi); }
+      .lgh-live-pill:hover { background: var(--lgh-surface-hover); border-color: var(--lgh-border-strong); }
     }
-    .lgh-live-pill:active { transform: scale(0.96); }
-    .lgh-live-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .lgh-live-pct { font-weight: 700; color: var(--accent); }
+    .lgh-live-pill:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
+    .lgh-live-pct { font-weight: 700; color: var(--lgh-accent); }
 
-    /* Collapsed 1-Click Frosted Restore Pill */
+    /* Collapsed 1-Click Corner Restore Pill */
     .lgh-restore-pill {
       position: fixed;
       right: 16px;
@@ -552,80 +303,78 @@
       align-items: center;
       gap: 7px;
       height: 38px;
-      padding: 0 13px;
-      border-radius: 9999px;
-      color: var(--text);
-      font-size: 12px;
-      font-weight: 600;
+      padding: 0 12px;
+      border-radius: var(--lgh-radius-pill);
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       cursor: pointer;
       opacity: 1;
-      transform: translateY(0) scale(1);
-      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out), background-color 140ms ease;
+      transform: translateY(0);
+      transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease), border-color var(--lgh-dur-fast) ease;
     }
-    @starting-style {
-      .lgh-restore-pill {
-        opacity: 0;
-        transform: translateY(8px) scale(0.95);
-      }
-    }
+    @starting-style { .lgh-restore-pill { opacity: 0; transform: translateY(6px); } }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-restore-pill:hover {
-        background: var(--glass-bg-elevated);
-        transform: translateY(-1px);
-      }
+      .lgh-restore-pill:hover { border-color: var(--lgh-border-strong); transform: translateY(-1px); }
     }
-    .lgh-restore-pill:active { transform: scale(0.96); }
-    .lgh-restore-pill:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .lgh-restore-pill:active { transform: scale(0.97); }
+    .lgh-restore-pill:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
 
-    /* Floating Interruptible Frosted Toast */
+    /* Floating Interruptible Toast */
     .lgh-bar-toast {
       align-self: flex-start;
       max-width: 100%;
       display: inline-flex;
       align-items: center;
       gap: 7px;
-      padding: 7px 12px;
-      border-radius: 10px;
-      background: var(--glass-bg-elevated);
-      color: var(--text);
-      font-size: 12px;
-      font-weight: 500;
+      padding: 8px 12px;
+      border-radius: var(--lgh-radius-lg);
+      background: var(--lgh-surface);
+      border: 1px solid var(--lgh-border-strong);
+      box-shadow: var(--lgh-shadow-md);
+      color: var(--lgh-ink);
+      font: 500 var(--lgh-text-xs)/1.35 var(--lgh-font-sans);
       cursor: pointer;
       opacity: 0;
-      transform: translateY(4px) scale(0.97);
+      transform: translateY(4px);
       pointer-events: none;
-      transition: opacity 200ms var(--ease-out), transform 200ms var(--ease-out);
+      transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease);
     }
     .lgh-bar-toast[data-visible="true"] {
       opacity: 1;
-      transform: translateY(0) scale(1);
+      transform: translateY(0);
       pointer-events: auto;
     }
-    .lgh-bar-toast[data-tone="ok"] { border-color: color-mix(in srgb, var(--ok) 45%, var(--glass-border)); }
-    .lgh-bar-toast[data-tone="ok"] .lgh-toast-ico { color: var(--ok); }
-    .lgh-bar-toast[data-tone="error"] { border-color: color-mix(in srgb, var(--danger) 50%, var(--glass-border)); }
-    .lgh-bar-toast[data-tone="error"] .lgh-toast-ico { color: var(--danger); }
-    .lgh-toast-ico { display: inline-flex; flex-shrink: 0; }
+    .lgh-bar-toast[data-tone="ok"] .lgh-toast-icon { color: var(--lgh-success); }
+    .lgh-bar-toast[data-tone="error"] { border-color: var(--lgh-danger-border); }
+    .lgh-bar-toast[data-tone="error"] .lgh-toast-icon { color: var(--lgh-danger); }
+    .lgh-toast-icon { display: inline-flex; flex-shrink: 0; }
 
-    /* Dropdowns (concentric: 22px outer = 12px pad + 10px inner card; flush with compact bar) */
+    /* Popover / Dropdown */
     .lgh-dropdown {
       width: 100%;
       max-width: 100%;
       max-height: 460px;
       overflow-y: auto;
       overflow-x: hidden;
-      background: var(--glass-bg-elevated);
-      color: var(--text);
-      border-radius: 22px;
+      border-radius: var(--lgh-radius-xl);
+      box-shadow: var(--lgh-shadow-lg);
       padding: 12px;
       display: flex;
       flex-direction: column;
       gap: 10px;
       transform-origin: top left;
       opacity: 1;
-      transform: translateY(0) scale(1);
-      transition: opacity 180ms var(--ease-out), transform 180ms var(--ease-out);
+      transform: scale(1);
+      transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease);
     }
+    .lgh-dropdown[data-anchor="bottom-left"] { transform-origin: bottom left; }
+    .lgh-dropdown[data-anchor="top-right"] { transform-origin: top right; }
+    .lgh-dropdown[data-anchor="bottom-right"] { transform-origin: bottom right; }
+    @starting-style { .lgh-dropdown { opacity: 0; transform: scale(0.97); } }
+    .lgh-dropdown.is-right {
+      align-self: flex-end;
+      width: 312px;
+    }
+
     .lgh-dropdown-head {
       display: flex;
       align-items: center;
@@ -633,88 +382,223 @@
       gap: 8px;
       width: 100%;
     }
-    .lgh-dropdown-close {
+    .lgh-sec-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      width: 100%;
+      min-height: 24px;
+    }
+    .lgh-sec-title {
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+      text-transform: uppercase;
+      letter-spacing: 0.03em;
+      color: var(--lgh-muted);
+      margin: 0;
+    }
+    .lgh-sec-actions {
+      display: inline-flex;
+      align-items: center;
+      gap: 5px;
+      flex-shrink: 0;
+    }
+
+    .lgh-icon-close {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       width: 26px;
       height: 26px;
-      border: 0;
-      border-radius: 9999px;
-      background: var(--surface-subtle);
-      color: var(--muted);
+      border: 1px solid transparent;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-muted);
       cursor: pointer;
       flex-shrink: 0;
-      transition: background-color 140ms ease, color 140ms ease, transform 120ms var(--ease-out);
+      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
     }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-dropdown-close:hover { background: var(--surface-hover); color: var(--text); }
+      .lgh-icon-close:hover { background: var(--lgh-surface-hover); color: var(--lgh-ink); }
     }
-    .lgh-dropdown-close:active { transform: scale(0.94); }
-    .lgh-dropdown-close:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-    .lgh-dropdown[data-anchor="bottom-left"] { transform-origin: bottom left; }
-    .lgh-dropdown[data-anchor="top-right"] { transform-origin: top right; }
-    .lgh-dropdown[data-anchor="bottom-right"] { transform-origin: bottom right; }
-    @starting-style {
-      .lgh-dropdown {
-        opacity: 0;
-        transform: scale(0.96);
-      }
-    }
-    .lgh-dropdown.is-right {
-      align-self: flex-end;
-      width: 304px;
-    }
+    .lgh-icon-close:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
 
-    .lgh-sec-title {
-      font: 600 10.5px/1 var(--font-mono);
-      text-transform: uppercase;
-      letter-spacing: 0.07em;
-      color: var(--muted);
-      margin: 0;
-    }
     .lgh-list-stack {
       display: flex;
       flex-direction: column;
-      gap: 8px;
+      gap: 7px;
       min-width: 0;
       width: 100%;
     }
 
+    /* Filter Toolbar & Tabs */
+    .lgh-media-toolbar {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+    .lgh-tabs {
+      display: inline-flex;
+      align-items: center;
+      gap: 2px;
+      padding: 2px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
+      border: 1px solid var(--lgh-border);
+    }
+    .lgh-tab {
+      height: 24px;
+      padding: 0 8px;
+      border: 0;
+      border-radius: var(--lgh-radius-sm);
+      background: transparent;
+      color: var(--lgh-muted);
+      font: 550 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+      cursor: pointer;
+      transition: background-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
+    }
+    .lgh-tab.is-active {
+      background: var(--lgh-surface-active);
+      color: var(--lgh-ink);
+      font-weight: 600;
+      box-shadow: var(--lgh-shadow-sm);
+    }
+    .lgh-tab:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 1px; }
+
+    .lgh-ghost-pill {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      height: 24px;
+      padding: 0 8px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface);
+      color: var(--lgh-body);
+      font: 550 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+      cursor: pointer;
+      white-space: nowrap;
+      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
+    }
+    @media (hover: hover) and (pointer: fine) {
+      .lgh-ghost-pill:hover { background: var(--lgh-surface-subtle); border-color: var(--lgh-border-strong); color: var(--lgh-ink); }
+    }
+    .lgh-ghost-pill.is-active {
+      border-color: color-mix(in srgb, var(--lgh-accent) 45%, transparent);
+      background: var(--lgh-accent-soft);
+      color: var(--lgh-accent);
+    }
+    .lgh-ghost-pill:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 1px; }
+
+    .lgh-group-label {
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+      color: var(--lgh-muted);
+      padding: 3px 2px 0;
+    }
+
+    /* Stream Card */
     .lgh-stream-row {
       display: flex;
       flex-direction: column;
-      gap: 9px;
-      padding: 11px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
+      gap: 7px;
+      padding: 9px 11px;
+      border-radius: var(--lgh-radius-lg);
+      border: 1px solid var(--lgh-border);
+      background: var(--lgh-bg);
       min-width: 0;
       width: 100%;
-      overflow: hidden;
+    }
+    .lgh-stream-row.is-compact {
+      flex-direction: row;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      padding: 8px 10px;
+    }
+    .lgh-stream-row.is-compact .lgh-stream-actions {
+      width: auto;
+      flex-shrink: 0;
+    }
+    .lgh-stream-row.is-compact .lgh-queue-btn,
+    .lgh-stream-row.is-compact .lgh-dl-btn {
+      height: 28px;
+      padding: 0 9px;
+    }
+    .lgh-stream-head {
+      display: flex;
+      align-items: center;
+      gap: 9px;
+      min-width: 0;
+      width: 100%;
+    }
+    .lgh-glyph {
+      width: 28px;
+      height: 28px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-accent-soft);
+      color: var(--lgh-accent);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
     }
     .lgh-stream-info {
       min-width: 0;
-      width: 100%;
+      flex: 1;
       display: flex;
       flex-direction: column;
-      gap: 2px;
+      gap: 1px;
     }
     .lgh-stream-name {
-      font-size: 13px;
-      font-weight: 600;
-      letter-spacing: -0.01em;
+      font: 600 var(--lgh-text-sm)/1.3 var(--lgh-font-sans);
+      color: var(--lgh-ink);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
     .lgh-stream-meta {
-      font: 500 11px/1.25 var(--font-sans);
-      color: var(--muted);
+      font: 450 var(--lgh-text-xs)/1.3 var(--lgh-font-sans);
+      color: var(--lgh-muted);
       font-variant-numeric: tabular-nums;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
+    }
+    .lgh-header-badges {
+      display: inline-flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
+    }
+    .lgh-cc-badge {
+      display: inline-flex;
+      align-items: center;
+      gap: 3px;
+      padding: 3px 6px;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-accent-soft);
+      color: var(--lgh-accent);
+      font: 650 var(--lgh-text-xs)/1 var(--lgh-font-mono);
+      letter-spacing: 0.02em;
+    }
+    .lgh-cc-badge.is-off {
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-muted);
+    }
+    .lgh-cc-tag {
+      font: 650 var(--lgh-text-xs)/1 var(--lgh-font-mono);
+      letter-spacing: 0.02em;
+    }
+    .lgh-format-pill {
+      flex-shrink: 0;
+      padding: 3px 7px;
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface-subtle);
+      color: var(--lgh-body);
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-mono);
+      text-transform: uppercase;
     }
     .lgh-stream-actions {
       display: flex;
@@ -728,220 +612,180 @@
       flex: 1 1 0;
       min-width: 0;
       width: 0;
-      height: 31px;
-      padding: 0 24px 0 9px;
-      border-radius: 9px;
-      border: 1px solid var(--border);
-      background-color: var(--surface-subtle);
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+      height: 32px;
+      padding: 0 26px 0 9px;
+      border-radius: var(--lgh-radius-md);
+      border: 1px solid var(--lgh-border);
+      background-color: var(--lgh-surface);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
       background-repeat: no-repeat;
       background-position: right 8px center;
       appearance: none;
       -webkit-appearance: none;
-      color: var(--text);
-      font-size: 12px;
+      color: var(--lgh-ink);
+      font: 500 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       cursor: pointer;
     }
     .lgh-select:focus-visible,
-    .lgh-input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .lgh-input:focus-visible,
+    .lgh-sub-select:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 1px; }
 
-    .lgh-media-toolbar {
-      display: flex;
-      align-items: center;
-      justify-content: space-between;
-      gap: 6px;
-      flex-wrap: wrap;
-      margin-bottom: 6px;
-    }
-    .lgh-filter-pills {
-      display: inline-flex;
-      align-items: center;
-      gap: 3px;
-      padding: 2px;
-      border-radius: 9px;
-      background: var(--surface-subtle);
-    }
-    .lgh-filter-pill {
-      height: 24px;
-      padding: 0 8px;
-      border: 0;
-      border-radius: 7px;
-      background: transparent;
-      color: var(--muted);
-      font-size: 11px;
-      font-weight: 600;
-      cursor: pointer;
-    }
-    .lgh-filter-pill.is-active {
-      background: var(--pill-active-bg);
-      color: var(--text);
-      box-shadow: var(--pill-active-shadow);
-    }
-    .lgh-small-toggle {
-      height: 24px;
-      padding: 0 8px;
-      border: 1px solid var(--border);
-      border-radius: 9999px;
-      background: transparent;
-      color: var(--muted);
-      font-size: 10.5px;
-      font-weight: 550;
-      cursor: pointer;
-      white-space: nowrap;
-    }
-    .lgh-small-toggle:hover { background: var(--surface-hover); color: var(--text); }
-    .lgh-small-toggle.is-active {
-      border-color: color-mix(in srgb, var(--accent) 45%, transparent);
-      color: var(--accent);
-      background: color-mix(in srgb, var(--accent) 12%, transparent);
-    }
-    .lgh-group-label {
-      font-size: 10px;
-      font-weight: 650;
-      letter-spacing: 0.04em;
-      text-transform: uppercase;
-      color: var(--muted);
-      padding: 2px 2px 0;
-    }
-    .lgh-stream-row.is-compact {
-      flex-direction: row;
-      align-items: center;
-      justify-content: space-between;
-      gap: 8px;
-      padding: 7px 10px;
-    }
-    .lgh-stream-row.is-compact .lgh-stream-actions {
-      width: auto;
-      flex-shrink: 0;
-    }
-    .lgh-stream-row.is-compact .lgh-queue-btn,
-    .lgh-stream-row.is-compact .lgh-dl-btn {
-      height: 27px;
-      padding: 0 8px;
-      font-size: 11px;
-    }
     .lgh-sub-row {
       display: flex;
       align-items: center;
-      gap: 7px;
+      gap: 8px;
       width: 100%;
       min-width: 0;
-      padding: 4px 8px;
-      border-radius: 8px;
-      background: var(--surface-hover);
+      padding: 5px 8px;
+      border-radius: var(--lgh-radius-md);
+      background: var(--lgh-surface-subtle);
     }
     .lgh-sub-check {
       display: inline-flex;
       align-items: center;
       gap: 5px;
       flex-shrink: 0;
-      font-size: 11px;
-      font-weight: 600;
-      color: var(--text);
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+      color: var(--lgh-ink);
       cursor: pointer;
       user-select: none;
     }
     .lgh-sub-check input {
       margin: 0;
-      accent-color: var(--accent);
+      width: 14px;
+      height: 14px;
+      accent-color: var(--lgh-cta-bg);
       cursor: pointer;
     }
     .lgh-sub-select {
       flex: 1 1 0;
       min-width: 0;
       width: 0;
-      height: 24px;
-      padding: 0 22px 0 7px;
-      border: 1px solid var(--border);
-      border-radius: 6px;
-      background-color: var(--surface-subtle);
-      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='11' height='11' viewBox='0 0 24 24' fill='none' stroke='%238e8e93' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpolyline points='6 9 12 15 18 9'/%3E%3C/svg%3E");
+      height: 26px;
+      padding: 0 24px 0 8px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-sm);
+      background-color: var(--lgh-surface);
+      background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='12' height='12' viewBox='0 0 24 24' fill='none' stroke='%2364748b' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
       background-repeat: no-repeat;
       background-position: right 6px center;
       appearance: none;
       -webkit-appearance: none;
-      color: var(--text);
-      font-size: 11px;
+      color: var(--lgh-ink);
+      font: 500 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
       cursor: pointer;
     }
-    .lgh-sub-select:disabled { opacity: 0.45; cursor: not-allowed; }
+    .lgh-sub-select:disabled { opacity: 0.48; cursor: not-allowed; }
 
-    .lgh-dl-btn {
-      flex-shrink: 0;
-      height: 31px;
-      padding: 0 13px;
-      border: 0;
-      border-radius: 9px;
-      background: var(--cta-bg);
-      color: var(--cta-fg);
-      font-size: 12px;
-      font-weight: 600;
-      cursor: pointer;
-      white-space: nowrap;
-      transition: background-color 140ms ease, transform 120ms var(--ease-out);
-    }
-    @media (hover: hover) and (pointer: fine) {
-      .lgh-dl-btn:hover { background: var(--cta-hi); }
-    }
-    .lgh-dl-btn:active { transform: scale(0.96); }
-    .lgh-dl-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-
+    .lgh-dl-btn,
     .lgh-queue-btn {
       flex-shrink: 0;
-      height: 31px;
-      padding: 0 10px;
-      border: 0;
-      border-radius: 9px;
-      background: var(--surface-hover);
-      color: var(--text);
-      font-size: 12px;
-      font-weight: 550;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      gap: 5px;
+      height: 32px;
+      border-radius: var(--lgh-radius-md);
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       cursor: pointer;
       white-space: nowrap;
-      transition: background-color 140ms ease, transform 120ms var(--ease-out);
+      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
+    }
+    .lgh-dl-btn {
+      padding: 0 11px;
+      border: 1px solid transparent;
+      background: var(--lgh-cta-bg);
+      color: var(--lgh-cta-fg);
+    }
+    .lgh-queue-btn {
+      padding: 0 9px;
+      border: 1px solid var(--lgh-border);
+      background: var(--lgh-surface);
+      color: var(--lgh-ink);
     }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-queue-btn:hover { background: color-mix(in srgb, var(--surface-hover) 140%, transparent); }
+      .lgh-dl-btn:hover { background: var(--lgh-cta-hover); }
+      .lgh-queue-btn:hover { background: var(--lgh-surface-hover); border-color: var(--lgh-border-strong); }
     }
-    .lgh-queue-btn:active { transform: scale(0.96); }
-    .lgh-queue-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+    .lgh-dl-btn:active, .lgh-queue-btn:active { transform: scale(0.97); }
+    .lgh-dl-btn:focus-visible, .lgh-queue-btn:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 2px; }
 
+    /* Compact Task Card */
     .lgh-task {
       display: flex;
       flex-direction: column;
-      gap: 9px;
-      padding: 11px 12px;
-      border-radius: 10px;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
+      gap: 7px;
+      padding: 9px 11px;
+      border-radius: var(--lgh-radius-lg);
+      border: 1px solid var(--lgh-border);
+      background: var(--lgh-bg);
       min-width: 0;
       width: 100%;
-      overflow: hidden;
     }
     .lgh-task-top {
       display: flex;
       align-items: center;
-      justify-content: space-between;
-      gap: 10px;
-      font-size: 13px;
+      gap: 8px;
       min-width: 0;
       width: 100%;
     }
     .lgh-task-title {
       flex: 1;
-      font-weight: 600;
-      letter-spacing: -0.01em;
+      min-width: 0;
+      font: 600 var(--lgh-text-sm)/1.3 var(--lgh-font-sans);
+      color: var(--lgh-ink);
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
-      min-width: 0;
     }
+    .lgh-stage-pill {
+      flex-shrink: 0;
+      padding: 2px 7px;
+      border-radius: var(--lgh-radius-pill);
+      background: var(--lgh-accent-soft);
+      color: var(--lgh-accent);
+      font: 600 var(--lgh-text-xs)/1.3 var(--lgh-font-sans);
+    }
+    .lgh-stage-pill.is-done { background: var(--lgh-success-soft); color: var(--lgh-success); }
+    .lgh-stage-pill.is-warn { background: var(--lgh-warn-soft); color: var(--lgh-warn); }
+    .lgh-stage-pill.is-err { background: var(--lgh-danger-soft); color: var(--lgh-danger); }
+
+    .lgh-task-pct {
+      flex-shrink: 0;
+      min-width: 34px;
+      text-align: right;
+      font: 650 var(--lgh-text-xs)/1 var(--lgh-font-mono);
+      color: var(--lgh-ink);
+      font-variant-numeric: tabular-nums;
+    }
+    .lgh-task-pct.is-done { color: var(--lgh-success); }
+    .lgh-task-pct.is-err { color: var(--lgh-danger); }
+
+    .lgh-progress-track {
+      height: 4px;
+      border-radius: var(--lgh-radius-pill);
+      background: var(--lgh-surface-subtle);
+      overflow: hidden;
+    }
+    .lgh-progress-fill {
+      width: 100%;
+      height: 100%;
+      border-radius: inherit;
+      background: var(--lgh-accent);
+      transform-origin: left center;
+      transform: scaleX(0);
+      transition: transform 150ms linear, background-color var(--lgh-dur-base) ease;
+    }
+    .lgh-progress-fill.is-done { background: var(--lgh-success); }
+    .lgh-progress-fill.is-warn { background: var(--lgh-warn); }
+    .lgh-progress-fill.is-err { background: var(--lgh-danger); }
+
     .lgh-task-footer {
       display: flex;
       align-items: center;
@@ -950,136 +794,62 @@
       min-width: 0;
       width: 100%;
     }
-    .lgh-task-right {
-      display: flex;
-      align-items: center;
-      gap: 5px;
-      flex-shrink: 0;
-    }
-    .lgh-task-pct {
-      flex-shrink: 0;
-      font: 650 12px/1 var(--font-mono);
-      color: var(--accent);
-      font-variant-numeric: tabular-nums;
-    }
-    .lgh-task-pct.is-done { color: var(--ok); }
-    .lgh-task-pct.is-err { color: var(--danger); }
-
-    .lgh-stepper {
-      display: grid;
-      grid-template-columns: repeat(3, minmax(0, 1fr));
-      gap: 3px;
-      padding: 3px;
-      border-radius: 10px;
-      background: var(--surface-subtle);
-      font-size: 11px;
-      width: 100%;
-    }
-    .lgh-step {
-      display: flex;
-      align-items: center;
-      justify-content: center;
-      gap: 4px;
-      min-width: 0;
-      padding: 4px 5px;
-      border-radius: 7px;
-      color: var(--muted);
-      font-weight: 550;
-      white-space: nowrap;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      transition: background-color 150ms var(--ease-out), color 150ms var(--ease-out), box-shadow 150ms var(--ease-out);
-    }
-    .lgh-step.is-active {
-      background: var(--pill-active-bg);
-      box-shadow: var(--pill-active-shadow);
-      color: var(--accent);
-      font-weight: 600;
-    }
-    .lgh-step.is-done {
-      color: var(--ok);
-      font-weight: 600;
-    }
-    .lgh-step-dot {
-      width: 5px;
-      height: 5px;
-      border-radius: 50%;
-      background: currentColor;
-      flex-shrink: 0;
-    }
-
-    .lgh-progress-track {
-      height: 5px;
-      border-radius: 9999px;
-      background: var(--surface-hover);
-      overflow: hidden;
-    }
-    .lgh-progress-fill {
-      width: 100%;
-      height: 100%;
-      border-radius: inherit;
-      background: var(--accent);
-      transform-origin: left center;
-      transform: scaleX(0);
-      transition: transform 160ms linear, background-color 180ms ease;
-    }
-    .lgh-progress-fill.is-done { background: var(--ok); }
-    .lgh-progress-fill.is-err { background: var(--danger); }
-
-    .lgh-task-metrics {
-      display: flex;
-      flex-direction: column;
-      gap: 1px;
-      min-width: 0;
+    .lgh-task-meta {
       flex: 1;
-      font: 500 11px/1.3 var(--font-sans);
-      color: var(--muted);
+      min-width: 0;
+      font: 450 var(--lgh-text-xs)/1.3 var(--lgh-font-sans);
+      color: var(--lgh-muted);
       font-variant-numeric: tabular-nums;
-    }
-    .lgh-task-metrics span {
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
-    .lgh-task-error {
-      padding: 6px 8px;
-      border-radius: 8px;
-      border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
-      background: color-mix(in srgb, var(--danger) 11%, transparent);
-      color: var(--danger);
-      font-size: 11.5px;
-      line-height: 1.35;
-      overflow-wrap: anywhere;
+    .lgh-task-controls {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      flex-shrink: 0;
     }
-
     .lgh-mini-btn {
       display: inline-flex;
       align-items: center;
       justify-content: center;
       gap: 4px;
-      height: 28px;
-      border: 0;
-      background: var(--surface-hover);
-      color: var(--body);
-      font-size: 11px;
-      font-weight: 600;
+      height: 26px;
+      padding: 0 9px;
+      border: 1px solid var(--lgh-border);
+      border-radius: var(--lgh-radius-sm);
+      background: var(--lgh-surface);
+      color: var(--lgh-body);
+      font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
       cursor: pointer;
-      padding: 0 10px;
-      border-radius: 9999px;
       white-space: nowrap;
-      transition: background-color 120ms ease, color 120ms ease, transform 110ms var(--ease-out);
+      transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
     }
     .lgh-mini-btn:active { transform: scale(0.96); }
-    .lgh-mini-btn:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+    .lgh-mini-btn:focus-visible { outline: 2px solid var(--lgh-accent); outline-offset: 1px; }
     .lgh-mini-btn.is-accent {
-      background: var(--cta-bg);
-      color: var(--cta-fg);
+      background: var(--lgh-cta-bg);
+      border-color: transparent;
+      color: var(--lgh-cta-fg);
     }
     @media (hover: hover) and (pointer: fine) {
-      .lgh-mini-btn:hover { background: color-mix(in srgb, var(--surface-hover) 140%, transparent); color: var(--text); }
-      .lgh-mini-btn.is-accent:hover { background: var(--cta-hi); color: var(--cta-fg); }
+      .lgh-mini-btn:hover { background: var(--lgh-surface-hover); border-color: var(--lgh-border-strong); color: var(--lgh-ink); }
+      .lgh-mini-btn.is-accent:hover { background: var(--lgh-cta-hover); color: var(--lgh-cta-fg); }
     }
 
+    .lgh-task-error {
+      padding: 7px 9px;
+      border-radius: var(--lgh-radius-md);
+      border: 1px solid var(--lgh-danger-border);
+      background: var(--lgh-danger-soft);
+      color: var(--lgh-danger);
+      font-size: var(--lgh-text-xs);
+      line-height: 1.4;
+      overflow-wrap: anywhere;
+    }
+
+    /* A-B Looper Popover */
     .lgh-loop-grid {
       display: grid;
       grid-template-columns: 1fr 1fr;
@@ -1089,24 +859,23 @@
       display: flex;
       flex-direction: column;
       gap: 4px;
-      font-size: 11px;
-      font-weight: 500;
-      color: var(--muted);
+      font: 550 var(--lgh-text-xs)/1.2 var(--lgh-font-sans);
+      color: var(--lgh-muted);
     }
     .lgh-input {
       height: 32px;
       padding: 0 9px;
-      border-radius: 8px;
-      border: 1px solid var(--border);
-      background: var(--surface-subtle);
-      color: var(--text);
-      font: 500 12px/1 var(--font-mono);
+      border-radius: var(--lgh-radius-md);
+      border: 1px solid var(--lgh-border);
+      background: var(--lgh-bg);
+      color: var(--lgh-ink);
+      font: 500 var(--lgh-text-sm)/1 var(--lgh-font-mono);
       font-variant-numeric: tabular-nums;
       width: 100%;
     }
     .lgh-loop-preview {
-      font: 500 11px/1.3 var(--font-mono);
-      color: var(--muted);
+      font: 500 var(--lgh-text-xs)/1.3 var(--lgh-font-mono);
+      color: var(--lgh-muted);
       font-variant-numeric: tabular-nums;
     }
     .lgh-loop-actions {
@@ -1117,31 +886,16 @@
 
     @media (max-width: 560px) {
       .lgh-btn-label { display: none; }
-      .lgh-live-pill { max-width: 150px; }
+      .lgh-live-pill { max-width: 145px; }
       .lgh-dropdown { width: calc(100vw - 24px); }
-    }
-
-    @media (prefers-reduced-transparency: reduce) {
-      .lgh-glass {
-        background: var(--glass-bg-solid);
-        backdrop-filter: none;
-        -webkit-backdrop-filter: none;
-      }
-      .lgh-glass::after { display: none; }
-      .lgh-dropdown, .lgh-bar-toast { background: var(--glass-bg-solid); }
-    }
-
-    @supports not (backdrop-filter: blur(1px)) {
-      .lgh-glass { background: var(--glass-bg-solid); }
-      .lgh-dropdown, .lgh-bar-toast { background: var(--glass-bg-solid); }
     }
 
     @media (prefers-reduced-motion: reduce) {
       .lgh-cinema, .lgh-bar-wrap, .lgh-dropdown, .lgh-bar-toast, .lgh-restore-pill {
         transform: none !important;
-        transition: opacity 140ms ease !important;
+        transition: opacity 120ms ease !important;
       }
-      .lgh-btn, .lgh-live-pill, .lgh-dl-btn, .lgh-queue-btn, .lgh-mini-btn, .lgh-progress-fill, .lgh-bar-progress {
+      .lgh-btn, .lgh-live-pill, .lgh-dl-btn, .lgh-queue-btn, .lgh-mini-btn, .lgh-ghost-pill, .lgh-progress-fill, .lgh-bar-progress {
         transition: none !important;
       }
     }
@@ -1149,21 +903,7 @@
 
   function showBarToast(message, tone = "ok") {
     ensureMounted();
-    if (!toastEl) return;
-    toastEl.replaceChildren();
-    const ico = document.createElement("span");
-    ico.className = "lgh-toast-ico";
-    ico.innerHTML = tone === "error" ? ICON_ALERT : ICON_CHECK;
-    const txt = document.createElement("span");
-    txt.textContent = message;
-    toastEl.append(ico, txt);
-    toastEl.dataset.tone = tone;
-    toastEl.setAttribute("role", tone === "error" ? "alert" : "status");
-    toastEl.dataset.visible = "true";
-    clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => {
-      if (toastEl) toastEl.dataset.visible = "false";
-    }, 3400);
+    toastCtrl?.show(message, tone);
   }
 
   function findPlayerRect() {
@@ -1199,7 +939,7 @@
     const vh = window.innerHeight;
     const barH = 50;
 
-    const targetW = Math.min(430, vw - 24);
+    const targetW = Math.min(476, vw - 24);
     if (rect && rect.bottom + barH + 14 <= vh) {
       const w = Math.max(320, Math.min(rect.width, targetW));
       const left = Math.max(12, Math.min(rect.left, vw - w - 12));
@@ -1251,7 +991,7 @@
     barEl.hidden = true;
 
     const barRow = document.createElement("div");
-    barRow.className = "lgh-bar lgh-glass";
+    barRow.className = "lgh-bar lgh-surface";
 
     const barProgress = document.createElement("div");
     barProgress.className = "lgh-bar-progress";
@@ -1267,9 +1007,33 @@
     dlBtn.title = "Downloads";
     dlBtn.setAttribute("aria-label", "Toggle Downloads");
     dlBtn.setAttribute("aria-expanded", "false");
-    dlBtn.innerHTML = `${ICON_DOWNLOAD}<span class="lgh-btn-label">Downloads</span><span class="lgh-badge" hidden>0</span>`;
+    dlBtn.innerHTML = `${lucideIcon("download", 16, 2)}<span class="lgh-btn-label">Downloads</span><span class="lgh-badge" hidden>0</span>`;
     dlBtn.addEventListener("click", () => {
       openMenu = openMenu === "downloads" ? null : "downloads";
+      renderUI();
+    });
+
+    const ccBtn = document.createElement("button");
+    ccBtn.type = "button";
+    ccBtn.className = "lgh-btn";
+    ccBtn.dataset.tool = "subtitles";
+    ccBtn.hidden = true;
+    ccBtn.title = "Subtitles detected — click to toggle downloading with subtitles";
+    ccBtn.setAttribute("aria-label", "Toggle download with subtitles");
+    ccBtn.setAttribute("aria-pressed", "true");
+    ccBtn.innerHTML = `${lucideIcon("subtitles", 16, 2)}<span class="lgh-cc-tag">CC</span>`;
+    ccBtn.addEventListener("click", () => {
+      const next = !settings.downloadSubtitles;
+      settings = { ...settings, downloadSubtitles: next };
+      subOverrides.clear();
+      lastStreamsSignature = "";
+      postToBridge("set-settings", { settings: { downloadSubtitles: next } });
+      showBarToast(
+        next
+          ? "Subtitles ON — downloads will include captions."
+          : "Subtitles OFF — downloading video only.",
+        "ok"
+      );
       renderUI();
     });
 
@@ -1291,12 +1055,12 @@
     shotBtn.dataset.tool = "screenshot";
     shotBtn.title = "Save video frame as PNG";
     shotBtn.setAttribute("aria-label", "Save video frame as PNG");
-    shotBtn.innerHTML = ICON_CAMERA;
+    shotBtn.innerHTML = lucideIcon("camera", 16, 1.9);
     shotBtn.addEventListener("click", () => {
       postToBridge("player-cmd", { action: "screenshot" });
     });
 
-    leftGroup.append(dlBtn, livePill, shotBtn);
+    leftGroup.append(dlBtn, ccBtn, livePill, shotBtn);
 
     const rightGroup = document.createElement("div");
     rightGroup.className = "lgh-group";
@@ -1305,10 +1069,10 @@
     cinemaBtn.type = "button";
     cinemaBtn.className = "lgh-btn";
     cinemaBtn.dataset.tool = "cinema";
-    cinemaBtn.title = "Cinema / Dim lights";
+    cinemaBtn.title = "Cinema mode";
     cinemaBtn.setAttribute("aria-label", "Toggle Cinema mode");
     cinemaBtn.setAttribute("aria-pressed", "false");
-    cinemaBtn.innerHTML = ICON_MOON;
+    cinemaBtn.innerHTML = lucideIcon("moon", 16, 1.9);
     cinemaBtn.addEventListener("click", () => {
       cinemaActive = !cinemaActive;
       renderUI();
@@ -1320,7 +1084,7 @@
     pipBtn.dataset.tool = "pip";
     pipBtn.title = "Picture-in-Picture";
     pipBtn.setAttribute("aria-label", "Toggle Picture-in-Picture");
-    pipBtn.innerHTML = ICON_PIP;
+    pipBtn.innerHTML = lucideIcon("pictureInPicture2", 16, 1.9);
     pipBtn.addEventListener("click", () => {
       postToBridge("player-cmd", { action: "pip" });
     });
@@ -1329,10 +1093,10 @@
     loopBtn.type = "button";
     loopBtn.className = "lgh-btn";
     loopBtn.dataset.tool = "looper";
-    loopBtn.title = "A-B Video Looper";
-    loopBtn.setAttribute("aria-label", "Toggle A-B Video Looper");
+    loopBtn.title = "A-B Looper";
+    loopBtn.setAttribute("aria-label", "Toggle A-B Looper");
     loopBtn.setAttribute("aria-expanded", "false");
-    loopBtn.innerHTML = ICON_REPEAT;
+    loopBtn.innerHTML = lucideIcon("repeat", 16, 1.9);
     loopBtn.addEventListener("click", () => {
       openMenu = openMenu === "looper" ? null : "looper";
       renderUI();
@@ -1343,7 +1107,7 @@
     closeBtn.className = "lgh-btn";
     closeBtn.title = "Minimize player bar";
     closeBtn.setAttribute("aria-label", "Minimize player bar");
-    closeBtn.innerHTML = ICON_CLOSE;
+    closeBtn.innerHTML = lucideIcon("x", 15, 2);
     closeBtn.addEventListener("click", () => {
       barDismissed = true;
       openMenu = null;
@@ -1355,24 +1119,20 @@
     barRow.append(leftGroup, rightGroup, barProgress);
 
     dropdownEl = document.createElement("div");
-    dropdownEl.className = "lgh-dropdown lgh-glass";
+    dropdownEl.className = "lgh-dropdown lgh-surface";
     dropdownEl.hidden = true;
 
     toastEl = document.createElement("div");
-    toastEl.className = "lgh-bar-toast lgh-glass";
+    toastEl.className = "lgh-bar-toast";
     toastEl.dataset.visible = "false";
     toastEl.dataset.tone = "ok";
-    toastEl.title = "Click to dismiss";
-    toastEl.addEventListener("click", () => {
-      clearTimeout(toastTimer);
-      toastEl.dataset.visible = "false";
-    });
+    toastCtrl = createToastController(toastEl);
 
     barEl.append(barRow, dropdownEl, toastEl);
 
     restorePillEl = document.createElement("button");
     restorePillEl.type = "button";
-    restorePillEl.className = "lgh-restore-pill lgh-glass";
+    restorePillEl.className = "lgh-restore-pill lgh-surface";
     restorePillEl.hidden = true;
     restorePillEl.title = "Restore player bar";
     restorePillEl.setAttribute("aria-label", "Restore player bar");
@@ -1388,22 +1148,19 @@
     window.addEventListener("resize", schedulePositionUpdate, { passive: true });
     document.addEventListener("fullscreenchange", schedulePositionUpdate);
 
-    // Shadow-DOM-aware click-outside dismissal for open dropdowns
-    document.addEventListener("pointerdown", (e) => {
-      if (!openMenu || !barEl || barEl.hidden) return;
-      const path = typeof e.composedPath === "function" ? e.composedPath() : [];
-      if (!path.includes(barEl)) {
+    bindDismissablePopover({
+      containerEl: barEl,
+      isOpen: () => Boolean(openMenu),
+      onClose: () => {
         openMenu = null;
         renderUI();
-      }
-    }, true);
+      },
+    });
 
     document.addEventListener("keydown", (e) => {
-      if (e.key === "Escape") {
-        let changed = false;
-        if (openMenu) { openMenu = null; changed = true; }
-        if (cinemaActive) { cinemaActive = false; changed = true; }
-        if (changed) renderUI();
+      if (e.key === "Escape" && cinemaActive) {
+        cinemaActive = false;
+        renderUI();
       }
     });
   }
@@ -1419,9 +1176,12 @@
     const title = document.createElement("span");
     title.className = "lgh-task-title";
 
+    const stagePill = document.createElement("span");
+    stagePill.className = "lgh-stage-pill";
+
     const pctEl = document.createElement("span");
     pctEl.className = "lgh-task-pct";
-    top.append(title, pctEl);
+    top.append(title, stagePill, pctEl);
 
     const track = document.createElement("div");
     track.className = "lgh-progress-track";
@@ -1432,29 +1192,14 @@
     fill.className = "lgh-progress-fill";
     track.appendChild(fill);
 
-    const stepper = document.createElement("div");
-    stepper.className = "lgh-stepper";
-    const stepEls = ["Fetch", "Remux", "Save"].map((label) => {
-      const step = document.createElement("div");
-      step.className = "lgh-step";
-      const dot = document.createElement("span");
-      dot.className = "lgh-step-dot";
-      step.append(dot, document.createTextNode(label));
-      stepper.appendChild(step);
-      return step;
-    });
-
     const footer = document.createElement("div");
     footer.className = "lgh-task-footer";
 
-    const metrics = document.createElement("div");
-    metrics.className = "lgh-task-metrics";
-    const leftTxt = document.createElement("span");
-    const rightTxt = document.createElement("span");
-    metrics.append(leftTxt, rightTxt);
+    const metaEl = document.createElement("span");
+    metaEl.className = "lgh-task-meta";
 
-    const rightTop = document.createElement("div");
-    rightTop.className = "lgh-task-right";
+    const controls = document.createElement("div");
+    controls.className = "lgh-task-controls";
 
     const pauseBtn = document.createElement("button");
     pauseBtn.type = "button";
@@ -1464,37 +1209,37 @@
     const retryBtn = document.createElement("button");
     retryBtn.type = "button";
     retryBtn.className = "lgh-mini-btn is-accent";
-    retryBtn.innerHTML = `${ICON_RETRY}<span>Retry</span>`;
+    retryBtn.innerHTML = `${lucideIcon("rotateCcw", 12, 2.2)}<span>Retry</span>`;
     retryBtn.hidden = true;
 
     const actBtn = document.createElement("button");
     actBtn.type = "button";
     actBtn.className = "lgh-mini-btn";
 
-    rightTop.append(pauseBtn, retryBtn, actBtn);
-    footer.append(metrics, rightTop);
+    controls.append(pauseBtn, retryBtn, actBtn);
+    footer.append(metaEl, controls);
 
     const errEl = document.createElement("div");
     errEl.className = "lgh-task-error";
     errEl.setAttribute("role", "alert");
     errEl.hidden = true;
 
-    card.append(top, track, stepper, footer, errEl);
+    card.append(top, track, footer, errEl);
 
     const ref = {
       card,
       title,
+      stagePill,
       pctEl,
       pauseBtn,
       retryBtn,
       actBtn,
-      stepEls,
       track,
       fill,
-      leftTxt,
-      rightTxt,
+      metaEl,
       errEl,
       task: null,
+      pauseMode: "",
     };
 
     pauseBtn.addEventListener("click", () => {
@@ -1537,7 +1282,7 @@
 
   function patchTaskCard(ref, task) {
     ref.task = task;
-    const stats = computeTaskStats(task);
+    const stats = metricsTracker.compute(task);
     const labelName = task.fileName || task.pageTitle || "video";
     if (ref.title.textContent !== labelName) {
       ref.title.textContent = labelName;
@@ -1545,7 +1290,15 @@
     }
 
     const isDone = task.state === "completed";
+    const isPaused = task.state === "paused";
     const isErr = task.state === "failed" || task.state === "cancelled";
+
+    if (ref.stagePill.textContent !== stats.stageLabel) {
+      ref.stagePill.textContent = stats.stageLabel;
+    }
+    ref.stagePill.classList.toggle("is-done", isDone);
+    ref.stagePill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
+    ref.stagePill.classList.toggle("is-err", task.state === "failed");
 
     ref.pctEl.textContent = `${stats.pct}%`;
     ref.pctEl.classList.toggle("is-done", isDone);
@@ -1554,8 +1307,13 @@
     const canPause = !task.finished && (task.state === "downloading" || task.state === "paused" || task.state === "preparing");
     ref.pauseBtn.hidden = !canPause;
     if (canPause) {
-      const lbl = task.state === "paused" ? "Resume" : "Pause";
-      if (ref.pauseBtn.textContent !== lbl) ref.pauseBtn.textContent = lbl;
+      const mode = isPaused ? "resume" : "pause";
+      if (ref.pauseMode !== mode) {
+        ref.pauseMode = mode;
+        ref.pauseBtn.innerHTML = mode === "resume"
+          ? `${lucideIcon("play", 11, 2.2)}<span>Resume</span>`
+          : `${lucideIcon("pause", 11, 2.2)}<span>Pause</span>`;
+      }
     }
 
     ref.retryBtn.hidden = !(isErr && Boolean(task.streamKey));
@@ -1563,26 +1321,20 @@
     const actText = task.finished ? "Clear" : "Cancel";
     if (ref.actBtn.textContent !== actText) ref.actBtn.textContent = actText;
 
-    ref.stepEls.forEach((step, idx) => {
-      const stepDone = isDone || idx < stats.stageIdx;
-      const stepActive = !task.finished && !stepDone && idx === stats.stageIdx;
-      step.classList.toggle("is-done", stepDone);
-      step.classList.toggle("is-active", stepActive);
-    });
-
     ref.track.setAttribute("aria-valuenow", String(stats.pct));
     ref.track.setAttribute("aria-label", `${labelName} download progress`);
     ref.fill.style.transform = `scaleX(${Math.max(0, Math.min(1, stats.pct / 100))})`;
     ref.fill.classList.toggle("is-done", isDone);
-    ref.fill.classList.toggle("is-err", isErr);
+    ref.fill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
+    ref.fill.classList.toggle("is-err", task.state === "failed");
 
-    const segPart = stats.totalSegs > 0 ? ` · ${stats.doneSegs}/${stats.totalSegs} segs` : "";
-    ref.leftTxt.textContent = `${STATE_LABELS[task.state] || task.state}${segPart}`;
-
-    const parts = [stats.sizeStr];
-    if (stats.speedStr) parts.push(stats.speedStr);
-    if (stats.etaStr) parts.push(`~${stats.etaStr} left`);
-    ref.rightTxt.textContent = parts.filter(Boolean).join(" · ");
+    const metaParts = [stats.sizeStr];
+    if (stats.totalSegs > 0 && !task.finished) metaParts.push(`${stats.doneSegs}/${stats.totalSegs} segs`);
+    if (stats.speedStr) metaParts.push(stats.speedStr);
+    if (stats.etaStr) metaParts.push(`~${stats.etaStr}`);
+    const metaText = metaParts.filter(Boolean).join(" · ");
+    ref.metaEl.textContent = metaText;
+    ref.metaEl.title = metaText;
 
     const errMsg = (task.state === "failed" && task.error) ? String(task.error) : "";
     ref.errEl.hidden = !errMsg;
@@ -1595,33 +1347,40 @@
     lastStreamsSignature = "";
     taskCardRefs.clear();
 
-    dropdownEl.className = "lgh-dropdown lgh-glass";
+    dropdownEl.className = "lgh-dropdown lgh-surface";
     dropdownEl.replaceChildren();
-
-    tasksSectionEl = document.createElement("div");
-    tasksSectionEl.className = "lgh-list-stack";
-    tasksHeadingEl = document.createElement("p");
-    tasksHeadingEl.className = "lgh-sec-title";
-    tasksHeadingEl.textContent = "Active & Recent Downloads";
-    tasksListEl = document.createElement("div");
-    tasksListEl.className = "lgh-list-stack";
-    tasksSectionEl.append(tasksHeadingEl, tasksListEl);
 
     const dropHead = document.createElement("div");
     dropHead.className = "lgh-dropdown-head";
     streamsHeadingEl = document.createElement("p");
     streamsHeadingEl.className = "lgh-sec-title";
+
     const closeDropBtn = document.createElement("button");
     closeDropBtn.type = "button";
-    closeDropBtn.className = "lgh-dropdown-close";
+    closeDropBtn.className = "lgh-icon-close";
     closeDropBtn.title = "Close downloads";
     closeDropBtn.setAttribute("aria-label", "Close downloads panel");
-    closeDropBtn.innerHTML = ICON_CLOSE;
+    closeDropBtn.innerHTML = lucideIcon("x", 15, 2);
     closeDropBtn.addEventListener("click", () => {
       openMenu = null;
       renderUI();
     });
     dropHead.append(streamsHeadingEl, closeDropBtn);
+
+    tasksSectionEl = document.createElement("div");
+    tasksSectionEl.className = "lgh-list-stack";
+    const tasksHeadRow = document.createElement("div");
+    tasksHeadRow.className = "lgh-sec-row";
+    tasksHeadingEl = document.createElement("p");
+    tasksHeadingEl.className = "lgh-sec-title";
+    tasksHeadingEl.textContent = "Downloads";
+    tasksBulkEl = document.createElement("div");
+    tasksBulkEl.className = "lgh-sec-actions";
+    tasksHeadRow.append(tasksHeadingEl, tasksBulkEl);
+
+    tasksListEl = document.createElement("div");
+    tasksListEl.className = "lgh-list-stack";
+    tasksSectionEl.append(tasksHeadRow, tasksListEl);
 
     streamsToolbarEl = document.createElement("div");
     streamsToolbarEl.className = "lgh-media-toolbar";
@@ -1637,14 +1396,51 @@
 
     const taskList = Array.from(tasks.values()).sort((a, b) => (b.startedAt || 0) - (a.startedAt || 0));
     tasksSectionEl.hidden = taskList.length === 0;
-    tasksHeadingEl.textContent = `Active & Recent Downloads (${taskList.length})`;
+    tasksHeadingEl.textContent = `Downloads (${taskList.length})`;
 
     const liveIds = new Set(taskList.map((t) => t.taskId));
     for (const [id, ref] of taskCardRefs.entries()) {
       if (!liveIds.has(id)) {
         ref.card.remove();
         taskCardRefs.delete(id);
-        taskMetrics.delete(id);
+      }
+    }
+    metricsTracker.prune(liveIds);
+
+    tasksBulkEl.replaceChildren();
+    if (taskList.length > 0) {
+      const activeTasks = taskList.filter((t) => !t.finished);
+      const runningTasks = activeTasks.filter((t) => t.state === "downloading" || t.state === "preparing" || t.state === "queued");
+      const pausedTasks = activeTasks.filter((t) => t.state === "paused");
+      const finishedCount = taskList.filter((t) => t.finished).length;
+
+      if (activeTasks.length >= 2) {
+        const bulkPauseBtn = document.createElement("button");
+        bulkPauseBtn.type = "button";
+        bulkPauseBtn.className = "lgh-ghost-pill";
+        const shouldResumeAll = runningTasks.length === 0 && pausedTasks.length > 0;
+        bulkPauseBtn.innerHTML = shouldResumeAll
+          ? `${lucideIcon("play", 11, 2.2)}<span>Resume All</span>`
+          : `${lucideIcon("pause", 11, 2.2)}<span>Pause All</span>`;
+        bulkPauseBtn.addEventListener("click", () => {
+          postToBridge(shouldResumeAll ? "resume-all" : "pause-all");
+        });
+        tasksBulkEl.appendChild(bulkPauseBtn);
+      }
+
+      if (finishedCount > 0) {
+        const clearBtn = document.createElement("button");
+        clearBtn.type = "button";
+        clearBtn.className = "lgh-ghost-pill";
+        clearBtn.innerHTML = `${lucideIcon("checkCheck", 12, 2)}<span>Clear Finished</span>`;
+        clearBtn.addEventListener("click", () => {
+          for (const [id, t] of Array.from(tasks.entries())) {
+            if (t.finished) tasks.delete(id);
+          }
+          postToBridge("task-dismiss", { clearFinished: true });
+          renderUI();
+        });
+        tasksBulkEl.appendChild(clearBtn);
       }
     }
 
@@ -1662,7 +1458,6 @@
       }
     });
 
-    // Hide streams that already have an active, queued, paused, or saved task
     const claimedKeys = new Set();
     const claimedIds = new Set();
     for (const t of taskList) {
@@ -1690,15 +1485,13 @@
       ? sizeFiltered
       : sizeFiltered.filter((s) => getStreamCategory(s) === activeCategoryFilter);
 
-    const showStreamHead = sizeFiltered.length > 0 || hiddenSmallCount > 0 || taskList.length === 0;
-    streamsHeadingEl.hidden = !showStreamHead;
-    if (showStreamHead) {
-      streamsHeadingEl.textContent = sizeFiltered.length > 0
-        ? `Available Media (${sizeFiltered.length})`
-        : hiddenSmallCount > 0
-          ? "Available Media (0 above 10 MB)"
-          : "No streams indexed yet";
-    }
+    streamsHeadingEl.textContent = sizeFiltered.length > 0
+      ? `Media (${sizeFiltered.length})`
+      : hiddenSmallCount > 0
+        ? "Media (small items hidden)"
+        : taskList.length > 0
+          ? "Downloads"
+          : "No media detected";
 
     const showToolbar = activeTypes.length >= 2 || hiddenSmallCount > 0;
     streamsToolbarEl.hidden = !showToolbar;
@@ -1707,6 +1500,7 @@
     const sig = [
       activeCategoryFilter,
       showSmallMedia ? "1" : "0",
+      settings.downloadSubtitles ? "1" : "0",
       hiddenSmallCount,
       ...visibleStreams.map((s) => `${s.streamKey}:${s.segmentCount || 0}:${(s.variants || []).length}:${s.estimatedBytes || 0}:${s.hasSeparateAudio ? 1 : 0}:${(s.subtitles || []).length}:${s.label || ""}`),
     ].join("|");
@@ -1715,36 +1509,33 @@
 
     streamsToolbarEl.replaceChildren();
     if (activeTypes.length >= 2) {
-      const pills = document.createElement("div");
-      pills.className = "lgh-filter-pills";
       const tabs = [
         { id: "all", label: `All (${sizeFiltered.length})` },
         ...(counts.video > 0 ? [{ id: "video", label: `Video (${counts.video})` }] : []),
         ...(counts.audio > 0 ? [{ id: "audio", label: `Audio (${counts.audio})` }] : []),
         ...(counts.file > 0 ? [{ id: "file", label: `Files (${counts.file})` }] : []),
       ];
-      for (const tab of tabs) {
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = `lgh-filter-pill${activeCategoryFilter === tab.id ? " is-active" : ""}`;
-        btn.textContent = tab.label;
-        btn.addEventListener("click", () => {
-          activeCategoryFilter = tab.id;
-          lastStreamsSignature = "";
-          renderDownloadsDropdown();
-        });
-        pills.appendChild(btn);
-      }
-      streamsToolbarEl.appendChild(pills);
+      streamsToolbarEl.appendChild(
+        createSegmentedTabs({
+          ariaLabel: "Filter media type",
+          tabs,
+          activeId: activeCategoryFilter,
+          onChange: (id) => {
+            activeCategoryFilter = id;
+            lastStreamsSignature = "";
+            renderDownloadsDropdown();
+          },
+        })
+      );
     }
 
     if (hiddenSmallCount > 0) {
       const toggleBtn = document.createElement("button");
       toggleBtn.type = "button";
-      toggleBtn.className = `lgh-small-toggle${showSmallMedia ? " is-active" : ""}`;
+      toggleBtn.className = `lgh-ghost-pill${showSmallMedia ? " is-active" : ""}`;
       toggleBtn.textContent = showSmallMedia
-        ? `Hide <10 MB (${hiddenSmallCount})`
-        : `Show hidden (${hiddenSmallCount})`;
+        ? `Hide small (${hiddenSmallCount})`
+        : `Show small (${hiddenSmallCount})`;
       toggleBtn.title = "Toggle videos under 10 MB and audio under 4 MB";
       toggleBtn.addEventListener("click", () => {
         showSmallMedia = !showSmallMedia;
@@ -1780,6 +1571,10 @@
         const row = document.createElement("div");
         row.className = `lgh-stream-row${isCompact ? " is-compact" : ""}`;
 
+        const glyph = document.createElement("div");
+        glyph.className = "lgh-glyph";
+        glyph.innerHTML = lucideIcon(cat === "audio" ? "music" : cat === "file" ? "fileText" : "film", 15, 2);
+
         const info = document.createElement("div");
         info.className = "lgh-stream-info";
         const name = document.createElement("span");
@@ -1794,77 +1589,23 @@
         const updateStreamMeta = (variantId) => {
           const est = estimateStreamBytes(s, variantId);
           meta.textContent = [
-            s.format || "MP4",
             s.durationText || "",
             est > 0 ? `~${formatBytes(est)}` : "",
             s.segmentCount > 0 ? `${s.segmentCount} segs` : "",
             s.isLive ? "LIVE" : "",
             s.hasAes128 ? "AES-128" : "",
             s.hasSeparateAudio ? "+Audio" : "",
-          ].filter(Boolean).join(" · ");
+          ].filter(Boolean).join(" · ") || (s.format || "Media");
+          meta.title = meta.textContent;
         };
 
         const initialVariant = selectedVariants.get(s.streamKey) || s.defaultVariantId || null;
         updateStreamMeta(initialVariant);
-
         info.append(name, meta);
-        row.appendChild(info);
 
         let subCheckEl = null;
         let subSelectEl = null;
         const subs = !isCompact && Array.isArray(s.subtitles) ? s.subtitles : [];
-        if (subs.length > 0) {
-          const subRow = document.createElement("div");
-          subRow.className = "lgh-sub-row";
-
-          const checkLabel = document.createElement("label");
-          checkLabel.className = "lgh-sub-check";
-          subCheckEl = document.createElement("input");
-          subCheckEl.type = "checkbox";
-          subCheckEl.checked = true;
-          checkLabel.append(subCheckEl, document.createTextNode("Subs"));
-
-          subSelectEl = document.createElement("select");
-          subSelectEl.className = "lgh-sub-select";
-          subSelectEl.setAttribute("aria-label", "Select subtitle language");
-          const defaultIdx = pickDefaultSubtitleIndex(subs);
-          subs.forEach((sub, idx) => {
-            const opt = document.createElement("option");
-            opt.value = String(idx);
-            opt.textContent = sub.label || sub.lang || `Track ${idx + 1}`;
-            if (idx === defaultIdx) opt.selected = true;
-            subSelectEl.appendChild(opt);
-          });
-          subCheckEl.addEventListener("change", () => {
-            subSelectEl.disabled = !subCheckEl.checked;
-          });
-
-          subRow.append(checkLabel, subSelectEl);
-          row.appendChild(subRow);
-        }
-
-        const actions = document.createElement("div");
-        actions.className = "lgh-stream-actions";
-
-        let selectEl = null;
-        if (!isCompact && s.kind === "hls" && Array.isArray(s.variants) && s.variants.length > 1) {
-          selectEl = document.createElement("select");
-          selectEl.className = "lgh-select";
-          selectEl.setAttribute("aria-label", `Select quality for ${labelTxt}`);
-          for (const v of s.variants) {
-            const opt = document.createElement("option");
-            opt.value = v.id;
-            opt.textContent = v.label;
-            if (v.id === initialVariant) opt.selected = true;
-            selectEl.appendChild(opt);
-          }
-          selectEl.addEventListener("change", () => {
-            selectedVariants.set(s.streamKey, selectEl.value);
-            persistSelectedVariants();
-            updateStreamMeta(selectEl.value);
-          });
-          actions.appendChild(selectEl);
-        }
 
         const trigger = (queued) => {
           const chosen = selectEl ? selectEl.value : (selectedVariants.get(s.streamKey) || s.defaultVariantId || null);
@@ -1885,27 +1626,121 @@
             customTitle: labelTxt,
             queued,
           });
-          showBarToast(
-            queued
-              ? "Added to queue — track progress here or in the popup."
-              : "Download started — track progress here or in the popup.",
-            "ok"
-          );
+          showBarToast(queued ? "Added to queue." : "Download started.", "ok");
         };
 
+        let selectEl = null;
         const queueBtn = document.createElement("button");
         queueBtn.type = "button";
         queueBtn.className = "lgh-queue-btn";
-        queueBtn.textContent = isCompact ? "+" : "+ Queue";
-        queueBtn.title = "Add to sequential download queue";
+        queueBtn.innerHTML = isCompact
+          ? lucideIcon("listPlus", 14, 2)
+          : `${lucideIcon("listPlus", 14, 2)}<span>Queue</span>`;
+        queueBtn.title = "Add to download queue";
+        queueBtn.setAttribute("aria-label", `Queue ${labelTxt}`);
         queueBtn.addEventListener("click", () => trigger(true));
 
-        const btn = document.createElement("button");
-        btn.type = "button";
-        btn.className = "lgh-dl-btn";
-        btn.textContent = isCompact ? "Get" : "Download";
-        btn.addEventListener("click", () => trigger(false));
-        actions.append(queueBtn, btn);
+        const dlBtn = document.createElement("button");
+        dlBtn.type = "button";
+        dlBtn.className = "lgh-dl-btn";
+        dlBtn.innerHTML = `${lucideIcon("download", 14, 2.1)}<span>Download</span>`;
+        dlBtn.addEventListener("click", () => trigger(false));
+
+        if (isCompact) {
+          const compactActions = document.createElement("div");
+          compactActions.className = "lgh-stream-actions";
+          compactActions.append(queueBtn, dlBtn);
+          row.append(glyph, info, compactActions);
+          streamsListEl.appendChild(row);
+          continue;
+        }
+
+        const head = document.createElement("div");
+        head.className = "lgh-stream-head";
+        const badges = document.createElement("div");
+        badges.className = "lgh-header-badges";
+
+        let ccBadge = null;
+        if (subs.length > 0) {
+          ccBadge = document.createElement("span");
+          ccBadge.className = "lgh-cc-badge";
+          ccBadge.innerHTML = `${lucideIcon("subtitles", 12, 2.1)}<span>CC</span>`;
+          ccBadge.title = `${subs.length} subtitle track${subs.length === 1 ? "" : "s"} detected`;
+          badges.appendChild(ccBadge);
+        }
+
+        const badge = document.createElement("span");
+        badge.className = "lgh-format-pill";
+        badge.textContent = s.format || (s.kind === "hls" ? "HLS" : "MP4");
+        badges.appendChild(badge);
+        head.append(glyph, info, badges);
+        row.appendChild(head);
+
+        if (subs.length > 0) {
+          const defaultSubOn = subOverrides.has(s.streamKey)
+            ? subOverrides.get(s.streamKey)
+            : settings.downloadSubtitles !== false;
+
+          const subRow = document.createElement("div");
+          subRow.className = "lgh-sub-row";
+
+          const checkLabel = document.createElement("label");
+          checkLabel.className = "lgh-sub-check";
+          subCheckEl = document.createElement("input");
+          subCheckEl.type = "checkbox";
+          subCheckEl.checked = defaultSubOn;
+          checkLabel.append(subCheckEl, document.createTextNode("With subs"));
+
+          subSelectEl = document.createElement("select");
+          subSelectEl.className = "lgh-sub-select";
+          subSelectEl.setAttribute("aria-label", "Select subtitle language");
+          const defaultIdx = pickDefaultSubtitleIndex(subs);
+          subs.forEach((sub, idx) => {
+            const opt = document.createElement("option");
+            opt.value = String(idx);
+            opt.textContent = sub.label || sub.lang || `Track ${idx + 1}`;
+            if (idx === defaultIdx) opt.selected = true;
+            subSelectEl.appendChild(opt);
+          });
+
+          const syncSubState = () => {
+            const on = Boolean(subCheckEl.checked);
+            subSelectEl.disabled = !on;
+            if (ccBadge) ccBadge.classList.toggle("is-off", !on);
+            dlBtn.title = on ? "Download video + subtitles" : "Download video only (no subtitles)";
+          };
+          syncSubState();
+
+          subCheckEl.addEventListener("change", () => {
+            subOverrides.set(s.streamKey, subCheckEl.checked);
+            syncSubState();
+          });
+
+          subRow.append(checkLabel, subSelectEl);
+          row.appendChild(subRow);
+        }
+
+        const actions = document.createElement("div");
+        actions.className = "lgh-stream-actions";
+        if (s.kind === "hls" && Array.isArray(s.variants) && s.variants.length > 1) {
+          selectEl = document.createElement("select");
+          selectEl.className = "lgh-select";
+          selectEl.setAttribute("aria-label", `Select quality for ${labelTxt}`);
+          for (const v of s.variants) {
+            const opt = document.createElement("option");
+            opt.value = v.id;
+            opt.textContent = v.label;
+            if (v.id === initialVariant) opt.selected = true;
+            selectEl.appendChild(opt);
+          }
+          selectEl.addEventListener("change", () => {
+            selectedVariants.set(s.streamKey, selectEl.value);
+            persistSelectedVariants();
+            updateStreamMeta(selectEl.value);
+          });
+          actions.appendChild(selectEl);
+        }
+        actions.append(queueBtn, dlBtn);
         row.appendChild(actions);
         streamsListEl.appendChild(row);
       }
@@ -1917,12 +1752,26 @@
     renderedMenu = "looper";
     taskCardRefs.clear();
 
-    dropdownEl.className = "lgh-dropdown lgh-glass is-right";
+    dropdownEl.className = "lgh-dropdown lgh-surface is-right";
     dropdownEl.replaceChildren();
 
+    const head = document.createElement("div");
+    head.className = "lgh-dropdown-head";
     const h = document.createElement("p");
     h.className = "lgh-sec-title";
-    h.textContent = "A-B Video Looper";
+    h.textContent = "A-B Looper";
+
+    const closeBtn = document.createElement("button");
+    closeBtn.type = "button";
+    closeBtn.className = "lgh-icon-close";
+    closeBtn.title = "Close looper";
+    closeBtn.setAttribute("aria-label", "Close A-B looper");
+    closeBtn.innerHTML = lucideIcon("x", 15, 2);
+    closeBtn.addEventListener("click", () => {
+      openMenu = null;
+      renderUI();
+    });
+    head.append(h, closeBtn);
 
     const grid = document.createElement("div");
     grid.className = "lgh-loop-grid";
@@ -2016,7 +1865,7 @@
     inTo.addEventListener("keydown", (e) => { if (e.key === "Enter") submitLoop(); });
 
     actions.append(clearBtn, applyBtn);
-    dropdownEl.append(h, grid, preview, errBox, actions);
+    dropdownEl.append(head, grid, preview, errBox, actions);
   }
 
   function renderUI() {
@@ -2044,14 +1893,14 @@
       restorePillEl.replaceChildren();
       const ico = document.createElement("span");
       ico.style.display = "inline-flex";
-      ico.innerHTML = ICON_DOWNLOAD;
+      ico.innerHTML = lucideIcon("download", 15, 2);
       const lbl = document.createElement("span");
       if (activeTasks.length > 0) {
-        const topStats = computeTaskStats(activeTasks[0]);
+        const topStats = metricsTracker.compute(activeTasks[0]);
         lbl.textContent = `${topStats.pct}%`;
-        lbl.style.fontFamily = "var(--font-mono)";
+        lbl.style.fontFamily = "var(--lgh-font-mono)";
         lbl.style.fontVariantNumeric = "tabular-nums";
-        lbl.style.color = "var(--accent)";
+        lbl.style.color = "var(--lgh-accent)";
       } else {
         lbl.textContent = "Media";
       }
@@ -2069,6 +1918,7 @@
     barEl.hidden = false;
 
     const dlBtn = barEl.querySelector('[data-tool="downloads"]');
+    const ccBtn = barEl.querySelector('[data-tool="subtitles"]');
     const badge = dlBtn.querySelector(".lgh-badge");
     const livePill = barEl.querySelector(".lgh-live-pill");
     const barProgress = barEl.querySelector(".lgh-bar-progress");
@@ -2078,9 +1928,20 @@
     dlBtn.classList.toggle("is-active", openMenu === "downloads");
     dlBtn.setAttribute("aria-expanded", String(openMenu === "downloads"));
 
+    const hasSubtitles = streams.some((s) => Array.isArray(s.subtitles) && s.subtitles.length > 0);
+    if (ccBtn) {
+      ccBtn.hidden = !hasSubtitles;
+      const subOn = settings.downloadSubtitles !== false;
+      ccBtn.classList.toggle("is-active", subOn);
+      ccBtn.setAttribute("aria-pressed", String(subOn));
+      ccBtn.title = subOn
+        ? "Subtitles ON — click to download video only"
+        : "Subtitles OFF — click to include subtitles";
+    }
+
     if (activeTasks.length > 0) {
       const topTask = activeTasks[0];
-      const stats = computeTaskStats(topTask);
+      const stats = metricsTracker.compute(topTask);
       livePill.hidden = false;
       livePill.replaceChildren();
       const pctSpan = document.createElement("span");
@@ -2139,6 +2000,13 @@
       if (detail.theme === "light" || detail.theme === "dark") {
         currentTheme = detail.theme;
       }
+      if (detail.settings && typeof detail.settings === "object") {
+        settings = {
+          prefetchEnabled: detail.settings.prefetchEnabled !== false,
+          remuxMp4: detail.settings.remuxMp4 !== false,
+          downloadSubtitles: detail.settings.downloadSubtitles !== false,
+        };
+      }
       if (Array.isArray(detail.streams)) streams = detail.streams;
       if (Array.isArray(detail.tasks)) {
         for (const t of detail.tasks) {
@@ -2149,6 +2017,23 @@
         }
       }
       renderUI();
+      return;
+    }
+
+    if (type === "settings-changed") {
+      if (detail.settings && typeof detail.settings === "object") {
+        const prevSub = settings.downloadSubtitles !== false;
+        settings = {
+          prefetchEnabled: detail.settings.prefetchEnabled !== false,
+          remuxMp4: detail.settings.remuxMp4 !== false,
+          downloadSubtitles: detail.settings.downloadSubtitles !== false,
+        };
+        if (settings.downloadSubtitles !== prevSub) {
+          subOverrides.clear();
+          lastStreamsSignature = "";
+        }
+        renderUI();
+      }
       return;
     }
 
@@ -2168,12 +2053,25 @@
       return;
     }
 
+    if (type === "lgh:tasks-changed") {
+      if (Array.isArray(detail.tasks)) {
+        tasks.clear();
+        for (const t of detail.tasks) {
+          if (t?.taskId) {
+            tasks.set(t.taskId, t);
+            knownTaskIds.add(t.taskId);
+          }
+        }
+        renderUI();
+      }
+      return;
+    }
+
     if (type === "lgh:task-updated") {
       if (detail.task?.taskId) {
         const isBrandNew = !knownTaskIds.has(detail.task.taskId);
         knownTaskIds.add(detail.task.taskId);
         tasks.set(detail.task.taskId, detail.task);
-        // Only auto-open the Downloads menu when a new task starts and user hasn't minimized the bar
         if (isBrandNew && !detail.task.finished && !barDismissed) {
           openMenu = "downloads";
         }

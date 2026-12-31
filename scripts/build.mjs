@@ -31,6 +31,8 @@ const FIREFOX_YT_SKIP_FILES = new Set(["manifest.json", "popup.html"]);
 const REQUIRED_RUNTIME_FILES = [
   "background.js",
   "bridge.js",
+  "shared/tokens.css",
+  "shared/ui-core.js",
   "stream-utils.js",
   "embed-extractors.js",
   "courses/adapters.js",
@@ -294,6 +296,26 @@ function packBundledGuestExtension(sourceDir, outFile) {
   fs.writeFileSync(outFile, JSON.stringify(map), "utf8");
 }
 
+function compileShadowTokensCss() {
+  const raw = fs.readFileSync(path.join(SRC_DIR, "shared", "tokens.css"), "utf8");
+  const lightMatch = raw.match(/:root\s*\{([\s\S]*?)\}/);
+  const darkMatch = raw.match(/:root\[data-theme="dark"\][^{]*\{([\s\S]*?)\}/);
+  if (!lightMatch || !darkMatch) {
+    throw new Error("Failed to parse light/dark blocks from src/shared/tokens.css");
+  }
+  return `:host {\n${lightMatch[1].trim()}\n}\n:host([data-theme="dark"]) {\n${darkMatch[1].trim()}\n}`;
+}
+
+function injectShadowTokens(outDir, shadowCss) {
+  const uiCorePath = path.join(outDir, "shared", "ui-core.js");
+  const src = fs.readFileSync(uiCorePath, "utf8");
+  const token = '"__LGH_SHADOW_TOKENS_CSS__"';
+  if (!src.includes(token)) {
+    throw new Error("shared/ui-core.js is missing __LGH_SHADOW_TOKENS_CSS__ placeholder");
+  }
+  fs.writeFileSync(uiCorePath, src.replace(token, JSON.stringify(shadowCss)), "utf8");
+}
+
 function main() {
   const { cleanOnly, pack, targets } = parseArgs(process.argv.slice(2));
 
@@ -305,6 +327,7 @@ function main() {
 
   const pkg = readJson(path.join(ROOT, "package.json"));
   const baseManifest = readJson(path.join(MANIFESTS_DIR, "base.json"));
+  const shadowTokensCss = compileShadowTokensCss();
   fs.mkdirSync(DIST_DIR, { recursive: true });
 
   for (const target of targets) {
@@ -323,6 +346,8 @@ function main() {
         path.join(outDir, "bundled", "youtube-downloader-files.json")
       );
     }
+
+    injectShadowTokens(outDir, shadowTokensCss);
 
     const targetOverride = readJson(path.join(MANIFESTS_DIR, `${target}.json`));
     const manifest = mergeManifest(baseManifest, targetOverride);

@@ -3342,6 +3342,39 @@
     return cleaned.slice(0, 90) || "video";
   }
 
+  const pendingRouteAcks = new Map();
+
+  function inferEngineFolder(folderHint, fileName = "", mime = "") {
+    if (folderHint === "video" || folderHint === "audio" || folderHint === "docs") {
+      return folderHint;
+    }
+    const lowerName = String(fileName || "").toLowerCase();
+    const lowerMime = String(mime || "").toLowerCase();
+    if (/\.(?:mp4|m4v|webm|mov|mkv|ts|avi|3gp|vtt|srt)$/.test(lowerName) || lowerMime.startsWith("video/")) {
+      return "video";
+    }
+    if (/\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName) || lowerMime.startsWith("audio/")) {
+      return "audio";
+    }
+    return "docs";
+  }
+
+  function registerDownloadRoute(url, fileName, folder) {
+    return new Promise((resolve) => {
+      const routeId = `eng_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      const done = () => {
+        const entry = pendingRouteAcks.get(routeId);
+        if (!entry) return;
+        clearTimeout(entry.timer);
+        pendingRouteAcks.delete(routeId);
+        resolve();
+      };
+      const timer = setTimeout(done, 120);
+      pendingRouteAcks.set(routeId, { done, timer });
+      postToBridge("register-download-route", { routeId, url, fileName, folder });
+    });
+  }
+
   function flushSaveBlobQueue() {
     if (!saveBlobQueue.length) {
       saveBlobTimer = null;
@@ -3354,29 +3387,33 @@
       return;
     }
     saveBlobTimer = null;
-    const { blob, fileName, resolve, reject } = saveBlobQueue.shift();
+    const { blob, fileName, folder, resolve, reject } = saveBlobQueue.shift();
     lastSaveClickAt = Date.now();
-    try {
-      const blobUrl = URL.createObjectURL(blob);
-      const a = document.createElement("a");
-      a.href = blobUrl;
-      a.download = fileName;
-      (document.body || document.documentElement).appendChild(a);
-      a.click();
-      a.remove();
-      setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
-      resolve();
-    } catch (err) {
-      reject(err);
-    }
-    if (saveBlobQueue.length) {
-      saveBlobTimer = setTimeout(flushSaveBlobQueue, SAVE_CLICK_INTERVAL_MS);
-    }
+    (async () => {
+      try {
+        const blobUrl = URL.createObjectURL(blob);
+        const resolvedFolder = inferEngineFolder(folder, fileName, blob?.type);
+        await registerDownloadRoute(blobUrl, fileName, resolvedFolder);
+        const a = document.createElement("a");
+        a.href = blobUrl;
+        a.download = fileName;
+        (document.body || document.documentElement).appendChild(a);
+        a.click();
+        a.remove();
+        setTimeout(() => URL.revokeObjectURL(blobUrl), 60000);
+        resolve();
+      } catch (err) {
+        reject(err);
+      }
+      if (saveBlobQueue.length) {
+        saveBlobTimer = setTimeout(flushSaveBlobQueue, SAVE_CLICK_INTERVAL_MS);
+      }
+    })();
   }
 
-  function saveMediaBlob(blob, fileName) {
+  function saveMediaBlob(blob, fileName, folder = "") {
     return new Promise((resolve, reject) => {
-      saveBlobQueue.push({ blob, fileName, resolve, reject });
+      saveBlobQueue.push({ blob, fileName, folder, resolve, reject });
       if (saveBlobTimer === null) flushSaveBlobQueue();
     });
   }
@@ -3536,7 +3573,7 @@
         ? `${videoBaseTitle}.${safeLang}.${safeExt}`
         : `${videoBaseTitle}.${safeExt}`;
       const mime = safeExt === "srt" ? "application/x-subrip;charset=utf-8" : "text/vtt;charset=utf-8";
-      await saveMediaBlob(new Blob([text], { type: mime }), fileName);
+      await saveMediaBlob(new Blob([text], { type: mime }), fileName, "video");
     } catch (err) {
       warn("Subtitle download failed:", err);
     }
@@ -3642,7 +3679,11 @@
           vtt: "text/vtt",
           srt: "application/x-subrip",
         };
-        await saveMediaBlob(new Blob([buf], { type: mimeMap[ext] || "application/octet-stream" }), taskState.fileName);
+        await saveMediaBlob(
+          new Blob([buf], { type: mimeMap[ext] || "application/octet-stream" }),
+          taskState.fileName,
+          stream.mediaCategory === "audio" ? "audio" : "docs"
+        );
 
         taskState.state = "completed";
         taskState.finished = true;
@@ -4013,6 +4054,11 @@
       if (prevRemux !== runtimeSettings.remuxMp4) {
         for (const s of streamsById.values()) broadcastStream(s);
       }
+      return;
+    }
+
+    if (type === "download-route-ack") {
+      pendingRouteAcks.get(detail.routeId)?.done();
       return;
     }
 

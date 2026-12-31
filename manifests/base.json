@@ -68,9 +68,11 @@
         "https://webz.telegram.org/*"
       ],
       "css": [
+        "shared/tokens.css",
         "telegram/styles.css"
       ],
       "js": [
+        "shared/ui-core.js",
         "telegram/content.js",
         "telegram/webk-batch.js",
         "telegram/weba-batch.js"

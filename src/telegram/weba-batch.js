@@ -37,7 +37,8 @@
   ]);
 
   const DOWNLOAD_SVG =
-    '<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></svg>';
+    window.__LGH_UI__?.lucideIcon?.("download", 15, 2.1) ||
+    '<svg xmlns="http://www.w3.org/2000/svg" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>';
 
   let lastContextMessage = null;
   let lastContextAt = 0;
@@ -45,6 +46,7 @@
   let batchStatusText = "";
   let floatingBarEl = null;
   let floatingBtnEl = null;
+  let inlineBtnEl = null;
 
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -56,23 +58,68 @@
   const findMessageElement = (node) =>
     node?.closest?.('[data-message-id], .Message, .message-list-item') || null;
 
+  const isSelectControlChecked = (ctrl) => {
+    if (!ctrl || !(ctrl instanceof Element)) return false;
+    if (
+      ctrl.classList.contains("is-selected") ||
+      ctrl.classList.contains("selected") ||
+      ctrl.classList.contains("checked")
+    ) {
+      return true;
+    }
+    if (ctrl.querySelector('input[type="checkbox"]:checked')) return true;
+    if (ctrl.querySelector('.icon-check, .icon-select, [class*="icon-check"], svg path, svg polyline')) {
+      return true;
+    }
+    const inner = ctrl.querySelector('[class*="check"], .Checkbox-main, span, i');
+    if (inner) {
+      const style = getComputedStyle(inner);
+      if (style.opacity !== "0" && style.visibility !== "hidden" && style.display !== "none") {
+        if (inner.className && /\b(checked|selected|active)\b/i.test(String(inner.className))) return true;
+      }
+    }
+    // Check if the circle itself is filled with Telegram's active selection accent color
+    const ctrlStyle = getComputedStyle(ctrl);
+    const bg = ctrlStyle.backgroundColor || "";
+    if (bg && bg !== "rgba(0, 0, 0, 0)" && bg !== "transparent" && !/^rgba?\(\s*0\s*,\s*0\s*,\s*0\s*(?:,\s*0(?:\.\d+)?)?\)$/.test(bg)) {
+      const r = ctrl.getBoundingClientRect();
+      if (r.width >= 14 && r.width <= 36 && r.height >= 14 && r.height <= 36) {
+        return true;
+      }
+    }
+    return false;
+  };
+
   const getSelectedMessages = () => {
     const found = new Set();
 
-    // Strategy 1: Standard WebA selection classes
+    // Strategy 1: Standard & hashed WebA selection classes (including restricted/protected chats)
     for (const el of document.querySelectorAll(
-      '.Message.is-selected, [data-message-id].is-selected, [data-message-id].selected, .message-list-item.is-selected'
+      '.Message.is-selected, .Message.selected, [data-message-id].is-selected, [data-message-id].selected, .message-list-item.is-selected, .message-list-item.selected, [data-message-id][class*="selected"]'
     )) {
       const msg = findMessageElement(el) || el;
       if (msg) found.add(msg);
     }
 
-    // Strategy 2: Checked select-control checkboxes or active select indicators inside messages
+    // Strategy 2: Checked select-control indicators / checkmarks inside messages
     for (const ctrl of document.querySelectorAll(
-      '.message-select-control input:checked, .Message input[type="checkbox"]:checked, [data-message-id] input[type="checkbox"]:checked, .message-select-control.is-selected, .message-select-control .icon-select'
+      '.message-select-control, [class*="message-select-control"], [class*="select-control"], .Message input[type="checkbox"]:checked, [data-message-id] input[type="checkbox"]:checked'
     )) {
-      const msg = findMessageElement(ctrl);
-      if (msg) found.add(msg);
+      if (ctrl.matches('input[type="checkbox"]:checked') || isSelectControlChecked(ctrl)) {
+        const msg = findMessageElement(ctrl);
+        if (msg) found.add(msg);
+      }
+    }
+
+    // Strategy 3: Restricted-group fallback — scan visible messages with active check icons
+    if (found.size === 0) {
+      for (const icon of document.querySelectorAll(
+        '[data-message-id] .icon-check, .Message .icon-check, [data-message-id] [class*="icon-check"]'
+      )) {
+        if (icon.closest('.MessageMeta, .message-outgoing-status, .Reactions, .ReactionButton')) continue;
+        const msg = findMessageElement(icon);
+        if (msg) found.add(msg);
+      }
     }
 
     // Dedupe by data-message-id and preserve DOM order
@@ -90,7 +137,7 @@
   const isVideoMessage = (el) =>
     Boolean(
       el?.querySelector(
-        'video, .Video, .video-duration, .message-media-duration, .message-video, .round-video, .RoundVideo, .icon-play, .icon-large-play, [class*="Video"], [class*="video-duration"]'
+        'video, .Video, .video-duration, .message-media-duration, .message-video, .round-video, .RoundVideo, .icon-play, .icon-large-play, [class*="Video"], [class*="video-duration"], [class*="media-duration"]'
       )
     );
 
@@ -103,10 +150,10 @@
   const isPhotoMessage = (el) => {
     if (!el) return false;
     const nodes = el.querySelectorAll(
-      'img.full-media, .Photo img, .AlbumItem img, .media-inner img, .media-inner canvas, .Media img'
+      'img.full-media, .Photo img, .AlbumItem img, .media-inner img, .media-inner canvas, .Media img, .Media canvas, .protected-content img, .protected-content canvas'
     );
     for (const node of nodes) {
-      if (node.closest('.Avatar, .emoji, .Sticker, .Reactions, .ReactionButton')) continue;
+      if (node.closest('.Avatar, .emoji, .Sticker, .Reactions, .ReactionButton, .WebPage')) continue;
       return true;
     }
     return false;
@@ -285,17 +332,17 @@
         const direct = getDirectMediaFromBubble(msgEl);
         if (direct) {
           if (direct.kind === "video") {
-            bridge.tel_download_video?.(direct.url);
+            bridge.tel_download_video?.(direct.url, { batch: true });
           } else if (direct.kind === "audio") {
-            bridge.tel_download_audio?.(direct.url);
+            bridge.tel_download_audio?.(direct.url, { batch: true });
           } else if (direct.kind === "image") {
-            bridge.tel_download_image?.(direct.url);
+            bridge.tel_download_image?.(direct.url, { batch: true });
           } else if (direct.kind === "file-link") {
             try {
               const res = await fetch(direct.url);
               if (res.ok) {
                 const blob = await res.blob();
-                await bridge.saveMediaBlob?.(blob, direct.fileName || `telegram_${item.id || Date.now()}.bin`);
+                await bridge.saveMediaBlob?.(blob, direct.fileName || `telegram_${item.id || Date.now()}.bin`, "docs");
               }
             } catch {}
           } else if (direct.kind === "document-click") {
@@ -308,8 +355,8 @@
         const resolved = await captureFromMediaViewer(msgEl, item.expectVideo);
         openedViewer = true;
         if (resolved?.url) {
-          if (resolved.kind === "video") bridge.tel_download_video?.(resolved.url);
-          else if (resolved.kind === "image") bridge.tel_download_image?.(resolved.url);
+          if (resolved.kind === "video") bridge.tel_download_video?.(resolved.url, { batch: true });
+          else if (resolved.kind === "image") bridge.tel_download_image?.(resolved.url, { batch: true });
         }
         await closeWebAMediaViewer();
         await sleep(160);
@@ -328,8 +375,85 @@
   };
 
   // =========================================================================
-  // 1. FLOATING MAIN-HTML MULTI-SELECT DOWNLOAD BAR (GUARANTEED VISIBLE)
+  // 1. INLINE BOTTOM SELECTION TOOLBAR BUTTON + FLOATING FALLBACK
   // =========================================================================
+
+  const findSelectionToolbar = () => {
+    const directSelectors = [
+      ".MessageSelectToolbar .MessageSelectToolbar-inner",
+      ".MessageSelectToolbar",
+      ".SelectModeToolbar",
+      '[class*="MessageSelectToolbar"]',
+      '[class*="SelectModeToolbar"]',
+    ];
+    for (const sel of directSelectors) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        if (r.width >= 180 && r.height >= 32 && r.height <= 96) {
+          return el;
+        }
+      }
+    }
+
+    // Fallback for restricted/hashed WebA builds: locate the bottom bar displaying "N message(s) selected"
+    const scope = document.querySelector("#MiddleColumn, .MiddleColumn, main") || document.body;
+    if (!scope) return null;
+    for (const node of scope.querySelectorAll("div, span")) {
+      if (node.children.length > 0) continue;
+      const txt = (node.textContent || "").trim();
+      if (!/^\d+\s+\S+\s+selected$/i.test(txt) && !/selected\s*\(?\d+\)?/i.test(txt)) continue;
+      let cur = node.parentElement;
+      while (cur && cur !== document.body) {
+        const r = cur.getBoundingClientRect();
+        if (r.width >= 220 && r.height >= 36 && r.height <= 88 && r.bottom >= window.innerHeight - 160) {
+          return cur;
+        }
+        cur = cur.parentElement;
+      }
+    }
+    return null;
+  };
+
+  const ensureInlineToolbarButton = (toolbar) => {
+    if (!toolbar) return null;
+    let existing = toolbar.querySelector(".tel-weba-inline-dl-btn");
+    if (existing) {
+      inlineBtnEl = existing;
+      return existing;
+    }
+
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "tel-weba-inline-dl-btn";
+    btn.addEventListener("click", (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      const latest = getSelectedMessages().filter(hasDownloadableMedia);
+      if (latest.length) downloadWebAMessages(latest);
+    });
+
+    const actionsGroup = toolbar.querySelector('.MessageSelectToolbar-actions, [class*="actions"]');
+    if (actionsGroup) {
+      actionsGroup.prepend(btn);
+    } else {
+      const trailingBtn = toolbar.querySelector(":scope > button:last-of-type");
+      if (trailingBtn) {
+        toolbar.insertBefore(btn, trailingBtn);
+      } else {
+        toolbar.appendChild(btn);
+      }
+    }
+    inlineBtnEl = btn;
+    return btn;
+  };
+
+  const removeStaleInlineButtons = (activeToolbar) => {
+    for (const btn of document.querySelectorAll(".tel-weba-inline-dl-btn")) {
+      if (!activeToolbar || !activeToolbar.contains(btn)) {
+        btn.remove();
+      }
+    }
+  };
 
   const ensureFloatingBar = () => {
     if (floatingBarEl && floatingBarEl.isConnected) return;
@@ -352,14 +476,37 @@
     document.body.appendChild(floatingBarEl);
   };
 
+  const applyBatchButtonState = (btn, label, title, disabled) => {
+    if (!btn) return;
+    btn.disabled = disabled;
+    if (btn.dataset.label !== label) {
+      btn.dataset.label = label;
+      btn.innerHTML = `${DOWNLOAD_SVG}<span>${label}</span>`;
+    }
+    if (title && btn.title !== title) {
+      btn.title = title;
+      btn.setAttribute("aria-label", title);
+    }
+  };
+
   const syncFloatingSelectionBar = () => {
     if (!document.body) return;
     ensureFloatingBar();
 
+    const toolbar = findSelectionToolbar();
+    removeStaleInlineButtons(toolbar);
+
     if (batchRunning) {
-      floatingBarEl.hidden = false;
-      floatingBtnEl.disabled = true;
-      floatingBtnEl.innerHTML = `${DOWNLOAD_SVG}<span>${batchStatusText || "Queuing…"}</span>`;
+      const statusLabel = batchStatusText || "Queuing…";
+      if (toolbar) {
+        const inlineBtn = ensureInlineToolbarButton(toolbar);
+        inlineBtn.hidden = false;
+        applyBatchButtonState(inlineBtn, statusLabel, statusLabel, true);
+        floatingBarEl.hidden = true;
+      } else {
+        floatingBarEl.hidden = false;
+        applyBatchButtonState(floatingBtnEl, statusLabel, statusLabel, true);
+      }
       return;
     }
 
@@ -368,19 +515,22 @@
 
     if (downloadable.length === 0) {
       floatingBarEl.hidden = true;
+      if (inlineBtnEl && inlineBtnEl.isConnected) inlineBtnEl.hidden = true;
       return;
     }
 
-    floatingBarEl.hidden = false;
-    floatingBtnEl.disabled = false;
-    const label =
-      downloadable.length === 1
-        ? "Download Selected (1)"
-        : `Download Selected (${downloadable.length})`;
-    if (floatingBtnEl.dataset.label !== label) {
-      floatingBtnEl.dataset.label = label;
-      floatingBtnEl.innerHTML = `${DOWNLOAD_SVG}<span>${label}</span>`;
-      floatingBtnEl.title = `Download ${downloadable.length} selected media file${downloadable.length === 1 ? "" : "s"}`;
+    const inlineLabel = `Download (${downloadable.length})`;
+    const floatLabel = `Download Selected (${downloadable.length})`;
+    const title = `Download ${downloadable.length} selected media file${downloadable.length === 1 ? "" : "s"}`;
+
+    if (toolbar) {
+      const inlineBtn = ensureInlineToolbarButton(toolbar);
+      inlineBtn.hidden = false;
+      applyBatchButtonState(inlineBtn, inlineLabel, title, false);
+      floatingBarEl.hidden = true;
+    } else {
+      floatingBarEl.hidden = false;
+      applyBatchButtonState(floatingBtnEl, floatLabel, title, false);
     }
   };
 

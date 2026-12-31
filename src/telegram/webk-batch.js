@@ -1025,18 +1025,27 @@
     const label = t("download");
 
     for (const wrapper of wrappers) {
+      const rightContainer = wrapper.querySelector(".selection-container-right");
+      const rightVisible =
+        rightContainer &&
+        !rightContainer.hidden &&
+        !rightContainer.classList.contains("hide") &&
+        getComputedStyle(rightContainer).display !== "none";
+      const targetContainer =
+        (rightVisible ? rightContainer : null) ||
+        wrapper.querySelector(".selection-container") ||
+        wrapper;
+
       let button = wrapper.querySelector(".tel-webk-batch-dl");
       if (button) {
         if (button.title !== label) button.title = label;
         if (button.getAttribute("aria-label") !== label) button.setAttribute("aria-label", label);
+        if (!targetContainer.contains(button)) {
+          if (rightVisible) rightContainer.prepend(button);
+          else targetContainer.appendChild(button);
+        }
         continue;
       }
-
-      const rightContainer = wrapper.querySelector(".selection-container-right");
-      const targetContainer =
-        rightContainer ||
-        wrapper.querySelector(".selection-container") ||
-        wrapper;
 
       button = document.createElement("button");
       button.type = "button";
@@ -1046,7 +1055,7 @@
       button.setAttribute("aria-label", label);
       button.addEventListener("click", handleBatchDownloadClick);
 
-      if (rightContainer) {
+      if (rightVisible) {
         rightContainer.prepend(button);
       } else {
         targetContainer.appendChild(button);

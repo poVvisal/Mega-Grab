@@ -1,152 +1,49 @@
 /* ==========================================================================
-   Neutral Monochrome Frosted Glass Tokens (Apple / macOS style + Cool Blue)
-   Synced with extension popup via html[data-tmd-theme="light"|"dark"]
+   Lemme Grab HLS — Telegram WebK & WebA Overlay Styles (Neutral Utility)
+   Consumes single-source --lgh-* tokens loaded from src/shared/tokens.css
+   and synced via html[data-lgh-theme="light"|"dark"].
    ========================================================================== */
 
-#tel-downloader-progress-bar-container,
-.tel-webk-batch-dl {
-  --tel-glass-bg: rgba(255, 255, 255, 0.76);
-  --tel-glass-bg-solid: #f7f8fa;
-  --tel-glass-border: rgba(15, 23, 42, 0.12);
-  --tel-glass-rim: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.88),
-    rgba(255, 255, 255, 0.08) 42%,
-    rgba(255, 255, 255, 0.02) 64%,
-    rgba(255, 255, 255, 0.44)
-  );
-  --tel-shadow:
-    0 12px 34px rgba(15, 23, 42, 0.14),
-    0 2px 8px rgba(15, 23, 42, 0.08),
-    inset 0 1px 0 rgba(255, 255, 255, 0.88),
-    inset 0 -1px 0 rgba(15, 23, 42, 0.07);
-  --tel-subtle: rgba(15, 23, 42, 0.05);
-  --tel-hover: rgba(15, 23, 42, 0.09);
-  --tel-rule: rgba(15, 23, 42, 0.11);
-  --tel-rule-hi: rgba(15, 23, 42, 0.24);
-  --tel-ink: #1d1d1f;
-  --tel-body: #3a3a3c;
-  --tel-muted: #6e6e73;
-  --tel-cta-bg: #007aff;
-  --tel-cta-hi: #0066d6;
-  --tel-cta-fg: #ffffff;
-  --tel-dot: #8e8e93;
-  --tel-accent: #007aff;
-  --tel-active: #248a3d;
-  --tel-warn: #b25000;
-  --tel-error: #d70015;
-  --tel-ease-out: cubic-bezier(0.23, 1, 0.32, 1);
-  --tel-font-sans: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", system-ui, sans-serif;
-  --tel-font-mono: ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace;
-  --tel-grain: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='120' height='120'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.9' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)'/%3E%3C/svg%3E");
-}
-
-html[data-tmd-theme="dark"] #tel-downloader-progress-bar-container,
-html[data-tmd-theme="dark"] .tel-webk-batch-dl,
-html:not([data-tmd-theme="light"]).night #tel-downloader-progress-bar-container,
-html:not([data-tmd-theme="light"]).night .tel-webk-batch-dl,
-html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-container,
-html:not([data-tmd-theme="light"]).theme-dark .tel-webk-batch-dl {
-  --tel-glass-bg: rgba(20, 22, 27, 0.78);
-  --tel-glass-bg-solid: #15171c;
-  --tel-glass-border: rgba(255, 255, 255, 0.15);
-  --tel-glass-rim: linear-gradient(
-    135deg,
-    rgba(255, 255, 255, 0.34),
-    rgba(255, 255, 255, 0.02) 42%,
-    rgba(255, 255, 255, 0) 64%,
-    rgba(255, 255, 255, 0.14)
-  );
-  --tel-shadow:
-    0 14px 38px rgba(0, 0, 0, 0.56),
-    0 2px 10px rgba(0, 0, 0, 0.35),
-    inset 0 1px 0 rgba(255, 255, 255, 0.2),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.42);
-  --tel-subtle: rgba(255, 255, 255, 0.065);
-  --tel-hover: rgba(255, 255, 255, 0.12);
-  --tel-rule: rgba(255, 255, 255, 0.12);
-  --tel-rule-hi: rgba(255, 255, 255, 0.26);
-  --tel-ink: #f5f5f7;
-  --tel-body: #d1d1d6;
-  --tel-muted: #98989d;
-  --tel-cta-bg: #0a84ff;
-  --tel-cta-hi: #3399ff;
-  --tel-cta-fg: #ffffff;
-  --tel-dot: #8e8e93;
-  --tel-accent: #0a84ff;
-  --tel-active: #30d158;
-  --tel-warn: #ff9f0a;
-  --tel-error: #ff453a;
-}
-
 /* ==========================================================================
-   Floating Frosted Glass Downloads Card
+   Floating Downloads Card
    ========================================================================== */
 
 #tel-downloader-progress-bar-container {
   color-scheme: light;
   box-sizing: border-box;
   position: fixed;
-  isolation: isolate;
   right: max(14px, env(safe-area-inset-right));
   bottom: max(14px, env(safe-area-inset-bottom));
-  width: min(344px, calc(100vw - 24px));
+  width: min(352px, calc(100vw - 24px));
   max-height: calc(100vh - 28px);
   z-index: 2147483646;
-  background: var(--tel-glass-bg);
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
-  color: var(--tel-ink);
-  border: 1px solid var(--tel-glass-border);
-  border-radius: 14px;
-  box-shadow: var(--tel-shadow);
-  font: 12.5px/1.45 var(--tel-font-sans);
+  background: var(--lgh-surface);
+  color: var(--lgh-ink);
+  border: 1px solid var(--lgh-border);
+  border-radius: var(--lgh-radius-xl);
+  box-shadow: var(--lgh-shadow-lg);
+  font: 400 var(--lgh-text-sm)/1.45 var(--lgh-font-sans);
   -webkit-font-smoothing: antialiased;
   overflow: hidden;
   display: flex;
   flex-direction: column;
   text-align: start;
+  text-transform: none;
   opacity: 1;
-  transform: translateY(0) scale(1);
-  transition: opacity 200ms var(--tel-ease-out), transform 200ms var(--tel-ease-out);
+  transform: translateY(0);
+  transition: opacity var(--lgh-dur-base) var(--lgh-ease), transform var(--lgh-dur-base) var(--lgh-ease);
 }
 
 @starting-style {
   #tel-downloader-progress-bar-container {
     opacity: 0;
-    transform: translateY(6px) scale(0.97);
+    transform: translateY(6px);
   }
 }
 
-#tel-downloader-progress-bar-container::before {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  padding: 1px;
-  background: var(--tel-glass-rim);
-  -webkit-mask: linear-gradient(#000 0 0) content-box, linear-gradient(#000 0 0);
-  -webkit-mask-composite: xor;
-  mask-composite: exclude;
-  pointer-events: none;
-  z-index: 2;
-}
-
-#tel-downloader-progress-bar-container::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  opacity: 0.035;
-  mix-blend-mode: overlay;
-  background-image: var(--tel-grain);
-  z-index: 1;
-}
-
-html[data-tmd-theme="dark"] #tel-downloader-progress-bar-container,
-html:not([data-tmd-theme="light"]).night #tel-downloader-progress-bar-container,
-html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-container {
+html[data-lgh-theme="dark"] #tel-downloader-progress-bar-container,
+html:not([data-lgh-theme="light"]).night #tel-downloader-progress-bar-container,
+html:not([data-lgh-theme="light"]).theme-dark #tel-downloader-progress-bar-container {
   color-scheme: dark;
 }
 
@@ -155,7 +52,9 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
   display: none !important;
 }
 
-#tel-downloader-progress-bar-container * {
+#tel-downloader-progress-bar-container *,
+#tel-downloader-progress-bar-container *::before,
+#tel-downloader-progress-bar-container *::after {
   box-sizing: border-box;
 }
 
@@ -167,8 +66,10 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 #tel-downloader-progress-bar-container .tel-panel-heading {
   display: flex;
   flex-direction: column;
-  gap: 6px;
-  padding: 12px 15px 11px;
+  gap: 5px;
+  padding: 11px 13px 10px;
+  background: var(--lgh-bg);
+  border-bottom: 1px solid var(--lgh-border);
   flex-shrink: 0;
   cursor: grab;
   user-select: none;
@@ -188,11 +89,9 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
-  font: 600 10px/1 var(--tel-font-mono);
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
-  color: var(--tel-muted);
+  gap: 8px;
+  font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+  color: var(--lgh-muted);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status {
@@ -207,71 +106,87 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 
 #tel-downloader-progress-bar-container .tel-panel-status::before {
   content: "";
-  width: 6px;
-  height: 6px;
+  width: 7px;
+  height: 7px;
   border-radius: 50%;
   background: currentColor;
   flex-shrink: 0;
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status[data-state="neutral"]::before {
-  background: var(--tel-dot);
+  background: var(--lgh-dot);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status[data-state="active"] {
-  color: var(--tel-active);
+  color: var(--lgh-success);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status[data-state="active"]::before {
-  box-shadow: 0 0 0 3px color-mix(in srgb, var(--tel-active) 24%, transparent);
+  box-shadow: 0 0 0 3px var(--lgh-success-soft);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status[data-state="warn"] {
-  color: var(--tel-warn);
+  color: var(--lgh-warn);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-status[data-state="error"] {
-  color: var(--tel-error);
+  color: var(--lgh-danger);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-tools {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: 4px;
   flex-shrink: 0;
 }
 
 #tel-downloader-progress-bar-container .tel-panel-tools button {
   appearance: none;
-  padding: 3px 6px;
-  min-height: auto;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: inherit;
-  font: inherit;
-  letter-spacing: inherit;
-  text-transform: inherit;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 26px;
+  padding: 0 8px;
+  border: 1px solid var(--lgh-border);
+  border-radius: var(--lgh-radius-sm);
+  background: var(--lgh-surface);
+  color: var(--lgh-body);
+  font: 550 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+  text-transform: none;
+  letter-spacing: normal;
   cursor: pointer;
-  transition: color 140ms ease, background-color 140ms ease, transform 120ms var(--tel-ease-out);
+  transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease;
+}
+
+#tel-downloader-progress-bar-container .tel-panel-tools .tel-panel-theme {
+  min-width: 26px;
+  width: auto;
+  padding: 0 7px;
+}
+
+#tel-downloader-progress-bar-container .tel-panel-tools .tel-panel-theme.is-icon-only {
+  width: 26px;
+  padding: 0;
 }
 
 @media (hover: hover) and (pointer: fine) {
   #tel-downloader-progress-bar-container .tel-panel-tools button:hover {
-    background: var(--tel-hover);
-    color: var(--tel-ink);
+    background: var(--lgh-surface-subtle);
+    border-color: var(--lgh-border-strong);
+    color: var(--lgh-ink);
   }
 }
 
 #tel-downloader-progress-bar-container .tel-panel-tools button:active {
-  transform: scale(0.95);
+  transform: scale(0.96);
 }
 
 #tel-downloader-progress-bar-container .tel-panel-title {
   margin: 0;
-  font: 650 16.5px/1.2 var(--tel-font-sans);
-  letter-spacing: -0.02em;
-  color: var(--tel-ink);
+  font: 650 var(--lgh-text-md)/1.2 var(--lgh-font-sans);
+  letter-spacing: -0.015em;
+  color: var(--lgh-ink);
   min-width: 0;
   overflow-wrap: anywhere;
 }
@@ -285,8 +200,12 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 }
 
 #tel-downloader-progress-bar-container .tel-task {
-  padding: 11px 15px;
-  border-top: 1px solid var(--tel-rule);
+  padding: 10px 13px;
+  border-top: 1px solid var(--lgh-border);
+}
+
+#tel-downloader-progress-bar-container .tel-task:first-child {
+  border-top: 0;
 }
 
 #tel-downloader-progress-bar-container .tel-task-heading {
@@ -301,28 +220,31 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  font-weight: 600;
-  font-size: 12.5px;
-  color: var(--tel-ink);
+  font: 600 var(--lgh-text-sm)/1.3 var(--lgh-font-sans);
+  color: var(--lgh-ink);
 }
 
 #tel-downloader-progress-bar-container button {
   appearance: none;
-  background: var(--tel-subtle);
-  color: var(--tel-ink);
-  border: 1px solid var(--tel-rule);
-  border-radius: 8px;
-  font: 600 11px/1 var(--tel-font-sans);
-  padding: 6px 10px;
+  background: var(--lgh-surface-subtle);
+  color: var(--lgh-body);
+  border: 1px solid var(--lgh-border);
+  border-radius: var(--lgh-radius-sm);
+  font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+  text-transform: none;
+  letter-spacing: normal;
+  height: 26px;
+  padding: 0 9px;
   cursor: pointer;
   flex-shrink: 0;
-  transition: background-color 140ms ease, border-color 140ms ease, color 140ms ease, transform 120ms var(--tel-ease-out);
+  transition: background-color var(--lgh-dur-fast) ease, border-color var(--lgh-dur-fast) ease, color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
 }
 
 @media (hover: hover) and (pointer: fine) {
   #tel-downloader-progress-bar-container button:hover {
-    background: var(--tel-hover);
-    border-color: var(--tel-rule-hi);
+    background: var(--lgh-surface-hover);
+    border-color: var(--lgh-border-strong);
+    color: var(--lgh-ink);
   }
 }
 
@@ -332,73 +254,76 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 
 #tel-downloader-progress-bar-container button:focus-visible,
 #tel-downloader-progress-bar-container .tel-task:focus-visible {
-  outline: 2px solid var(--tel-accent);
+  outline: 2px solid var(--lgh-accent);
   outline-offset: 2px;
 }
 
 #tel-downloader-progress-bar-container button:disabled {
-  opacity: 0.45;
+  opacity: 0.48;
   cursor: not-allowed;
 }
 
 #tel-downloader-progress-bar-container [data-action="dismiss"] {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 24px;
+  height: 24px;
+  padding: 0;
   border: 0;
   background: transparent;
-  padding: 3px 6px;
-  min-height: auto;
-  border-radius: 6px;
-  color: var(--tel-muted);
-  font-size: 15px;
-  line-height: 1;
+  border-radius: var(--lgh-radius-sm);
+  color: var(--lgh-muted);
 }
 
 @media (hover: hover) and (pointer: fine) {
   #tel-downloader-progress-bar-container [data-action="dismiss"]:hover {
-    background: var(--tel-hover);
-    color: var(--tel-ink);
+    background: var(--lgh-surface-subtle);
+    color: var(--lgh-ink);
   }
 }
 
-/* GPU-Accelerated Progress Bar (transform: scaleX / translateX only) */
+/* Live Progress Bar (width-driven for universal compatibility, transform only for indeterminate) */
 #tel-downloader-progress-bar-container .progress {
   position: relative;
   height: 5px;
-  margin: 9px 0 7px;
-  background: var(--tel-hover);
-  border-radius: 9999px;
+  margin: 8px 0 7px;
+  background: var(--lgh-surface-subtle);
+  border-radius: var(--lgh-radius-pill);
   overflow: hidden;
 }
 
 #tel-downloader-progress-bar-container .progress > div {
   position: absolute;
-  inset: 0;
-  width: 100%;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 0%;
   height: 100%;
-  background: var(--tel-accent);
-  border-radius: 9999px;
-  transform-origin: left center;
-  transform: scaleX(0);
-  transition: transform 160ms linear, background-color 180ms ease;
+  background: var(--lgh-accent);
+  border-radius: var(--lgh-radius-pill);
+  transform: none;
+  transition: width 150ms linear, background-color var(--lgh-dur-base) ease;
 }
 
 #tel-downloader-progress-bar-container [data-state="completed"] .progress > div,
 #tel-downloader-progress-bar-container [data-state="handedOff"] .progress > div {
-  background: var(--tel-active);
+  background: var(--lgh-success);
 }
 
 #tel-downloader-progress-bar-container [data-state="failed"] .progress > div {
-  background: var(--tel-error);
+  background: var(--lgh-danger);
 }
 
 #tel-downloader-progress-bar-container [data-state="cancelled"] .progress > div {
-  background: var(--tel-warn);
+  background: var(--lgh-warn);
 }
 
 #tel-downloader-progress-bar-container .tel-indeterminate > div {
-  width: 36%;
+  width: 36% !important;
   transform: translateX(-100%);
   transition: none;
-  animation: tel-download-progress 1.3s infinite var(--tel-ease-out);
+  animation: tel-download-progress 1.3s infinite var(--lgh-ease);
 }
 
 @keyframes tel-download-progress {
@@ -411,44 +336,44 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
   display: flex;
   align-items: baseline;
   justify-content: space-between;
-  gap: 10px;
-  font: 500 10.5px/1.35 var(--tel-font-mono);
+  gap: 8px;
+  font: 500 var(--lgh-text-xs)/1.35 var(--lgh-font-sans);
   font-variant-numeric: tabular-nums;
-  color: var(--tel-muted);
+  color: var(--lgh-muted);
 }
 
 #tel-downloader-progress-bar-container .tel-task-progress-label {
-  letter-spacing: 0.04em;
-  text-transform: uppercase;
-  color: var(--tel-body);
+  color: var(--lgh-body);
+  text-transform: none;
+  letter-spacing: normal;
   white-space: nowrap;
   flex-shrink: 0;
 }
 
 #tel-downloader-progress-bar-container [data-state="downloading"] .tel-task-progress-label,
 #tel-downloader-progress-bar-container [data-state="saving"] .tel-task-progress-label {
-  color: var(--tel-accent);
+  color: var(--lgh-accent);
   font-weight: 600;
 }
 
 #tel-downloader-progress-bar-container [data-state="completed"] .tel-task-progress-label,
 #tel-downloader-progress-bar-container [data-state="handedOff"] .tel-task-progress-label {
-  color: var(--tel-active);
+  color: var(--lgh-success);
   font-weight: 600;
 }
 
 #tel-downloader-progress-bar-container [data-state="failed"] .tel-task-progress-label {
-  color: var(--tel-error);
+  color: var(--lgh-danger);
   font-weight: 600;
 }
 
 #tel-downloader-progress-bar-container [data-state="cancelled"] .tel-task-progress-label {
-  color: var(--tel-warn);
+  color: var(--lgh-warn);
   font-weight: 600;
 }
 
 #tel-downloader-progress-bar-container .tel-task-details {
-  color: var(--tel-muted);
+  color: var(--lgh-muted);
   text-align: end;
   min-width: 0;
   overflow-wrap: anywhere;
@@ -456,13 +381,13 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 
 #tel-downloader-progress-bar-container .tel-task-error {
   margin-top: 7px;
-  padding: 6px 8px;
-  border-radius: 7px;
-  border: 1px solid color-mix(in srgb, var(--tel-error) 36%, transparent);
-  background: color-mix(in srgb, var(--tel-error) 10%, transparent);
-  color: var(--tel-error);
-  font-size: 11.5px;
-  line-height: 1.35;
+  padding: 7px 9px;
+  border-radius: var(--lgh-radius-md);
+  border: 1px solid var(--lgh-danger-border);
+  background: var(--lgh-danger-soft);
+  color: var(--lgh-danger);
+  font-size: var(--lgh-text-xs);
+  line-height: 1.4;
   overflow-wrap: anywhere;
 }
 
@@ -479,14 +404,15 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 }
 
 #tel-downloader-progress-bar-container .tel-task-actions [data-action="retry"] {
-  background: var(--tel-cta-bg);
-  color: var(--tel-cta-fg);
+  background: var(--lgh-cta-bg);
+  color: var(--lgh-cta-fg);
   border-color: transparent;
 }
 
 @media (hover: hover) and (pointer: fine) {
   #tel-downloader-progress-bar-container .tel-task-actions [data-action="retry"]:hover {
-    background: var(--tel-cta-hi);
+    background: var(--lgh-cta-hover);
+    color: var(--lgh-cta-fg);
   }
 }
 
@@ -499,48 +425,47 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 }
 
 /* ==========================================================================
-   WebK Selection Bar Batch "D/L" Button (High-Contrast Monochrome Pill)
+   WebK Selection Bar Batch "D/L" Button
    ========================================================================== */
 
 .tel-webk-batch-dl {
   display: inline-flex !important;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 5px;
   width: auto !important;
-  min-width: 48px;
+  min-width: 52px;
   height: 32px !important;
-  padding: 0 13px !important;
+  padding: 0 12px !important;
   margin-inline-end: 8px;
   border: 1px solid transparent !important;
-  border-radius: 9999px !important;
-  background: var(--tel-cta-bg) !important;
-  color: var(--tel-cta-fg) !important;
-  font: 600 11.5px/1 var(--tel-font-sans) !important;
-  letter-spacing: 0.03em;
+  border-radius: var(--lgh-radius-md) !important;
+  background: var(--lgh-cta-bg) !important;
+  color: var(--lgh-cta-fg) !important;
+  font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans) !important;
   white-space: nowrap;
   flex-shrink: 0;
   cursor: pointer;
-  transition: background-color 140ms ease, transform 120ms var(--tel-ease-out);
+  transition: background-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
 }
 
 @media (hover: hover) and (pointer: fine) {
   .tel-webk-batch-dl:hover {
-    background: var(--tel-cta-hi) !important;
+    background: var(--lgh-cta-hover) !important;
   }
 }
 
 .tel-webk-batch-dl:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
 
 .tel-webk-batch-dl:focus-visible {
-  outline: 2px solid var(--tel-accent);
+  outline: 2px solid var(--lgh-accent);
   outline-offset: 2px;
 }
 
 .tel-webk-batch-dl:disabled {
-  opacity: 0.45;
+  opacity: 0.48;
   cursor: not-allowed;
   pointer-events: none;
 }
@@ -580,43 +505,54 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
 }
 
 /* ==========================================================================
-   Accessibility Fallbacks (Reduced Transparency, @supports, Reduced Motion)
+   WebA (/a/) Inline Selection Toolbar Button, Floating Fallback & Context Menu
    ========================================================================== */
 
-@media (prefers-reduced-transparency: reduce) {
-  #tel-downloader-progress-bar-container {
-    background: var(--tel-glass-bg-solid);
-    backdrop-filter: none;
-    -webkit-backdrop-filter: none;
-  }
-  #tel-downloader-progress-bar-container::after {
-    display: none;
+.tel-weba-inline-dl-btn {
+  display: inline-flex !important;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  height: 34px;
+  padding: 0 13px;
+  margin-inline: 6px;
+  border: 0;
+  border-radius: var(--lgh-radius-pill);
+  background: var(--lgh-cta-bg);
+  color: var(--lgh-cta-fg);
+  font: 600 var(--lgh-text-xs)/1 var(--lgh-font-sans);
+  text-transform: none;
+  letter-spacing: normal;
+  white-space: nowrap;
+  flex-shrink: 0;
+  cursor: pointer;
+  transition: background-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
+}
+
+.tel-weba-inline-dl-btn[hidden] {
+  display: none !important;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .tel-weba-inline-dl-btn:hover:not(:disabled) {
+    background: var(--lgh-cta-hover);
   }
 }
 
-@supports not (backdrop-filter: blur(1px)) {
-  #tel-downloader-progress-bar-container {
-    background: var(--tel-glass-bg-solid);
-  }
+.tel-weba-inline-dl-btn:active:not(:disabled) {
+  transform: scale(0.97);
 }
 
-@media (prefers-reduced-motion: reduce) {
-  #tel-downloader-progress-bar-container {
-    transform: none !important;
-    transition: opacity 140ms ease !important;
-  }
-  #tel-downloader-progress-bar-container .tel-indeterminate > div {
-    animation: none;
-    transform: translateX(90%);
-  }
-  #tel-downloader-progress-bar-container button,
-  #tel-downloader-progress-bar-container .progress > div,
-  .tel-webk-batch-dl {
-    transition: none !important;
-  }
+.tel-weba-inline-dl-btn:focus-visible {
+  outline: 2px solid var(--lgh-accent);
+  outline-offset: 2px;
 }
 
-/* WebA (/a/) Floating Multi-Select Bar & Context Menu Download Controls */
+.tel-weba-inline-dl-btn:disabled {
+  opacity: 0.65;
+  cursor: wait;
+}
+
 .tel-weba-floating-bar {
   position: fixed;
   left: 50%;
@@ -626,44 +562,77 @@ html:not([data-tmd-theme="light"]).theme-dark #tel-downloader-progress-bar-conta
   display: inline-flex;
   align-items: center;
   padding: 5px;
-  border-radius: 9999px;
-  background: rgba(28, 28, 30, 0.84);
-  backdrop-filter: blur(18px) saturate(170%);
-  -webkit-backdrop-filter: blur(18px) saturate(170%);
-  border: 1px solid rgba(255, 255, 255, 0.16);
-  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.42), inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  border-radius: var(--lgh-radius-pill);
+  background: var(--lgh-surface);
+  border: 1px solid var(--lgh-border);
+  box-shadow: var(--lgh-shadow-lg);
 }
+
 .tel-weba-floating-bar[hidden] {
   display: none !important;
 }
+
 .tel-weba-floating-btn {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
+  gap: 7px;
   height: 36px;
-  padding: 0 16px;
+  padding: 0 15px;
   border: 0;
-  border-radius: 9999px;
-  background: #0a84ff;
-  color: #ffffff;
-  font: 600 13px/1 -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif;
+  border-radius: var(--lgh-radius-pill);
+  background: var(--lgh-cta-bg);
+  color: var(--lgh-cta-fg);
+  font: 600 var(--lgh-text-sm)/1 var(--lgh-font-sans);
   cursor: pointer;
   white-space: nowrap;
-  transition: background-color 140ms ease, transform 120ms ease;
+  transition: background-color var(--lgh-dur-fast) ease, transform var(--lgh-dur-fast) var(--lgh-ease);
 }
-.tel-weba-floating-btn:hover:not(:disabled) {
-  background: #2c96ff;
+
+@media (hover: hover) and (pointer: fine) {
+  .tel-weba-floating-btn:hover:not(:disabled) {
+    background: var(--lgh-cta-hover);
+  }
 }
+
 .tel-weba-floating-btn:active:not(:disabled) {
-  transform: scale(0.96);
+  transform: scale(0.97);
 }
+
+.tel-weba-floating-btn:focus-visible {
+  outline: 2px solid var(--lgh-accent);
+  outline-offset: 2px;
+}
+
 .tel-weba-floating-btn:disabled {
-  opacity: 0.72;
+  opacity: 0.65;
   cursor: wait;
 }
+
 .tel-weba-ctx-download {
   cursor: pointer;
 }
+
 .tel-weba-ctx-download .tel-weba-ctx-icon {
   margin-inline-end: 1.25rem;
+}
+
+/* ==========================================================================
+   Reduced Motion Accessibility
+   ========================================================================== */
+
+@media (prefers-reduced-motion: reduce) {
+  #tel-downloader-progress-bar-container {
+    transform: none !important;
+    transition: opacity 120ms ease !important;
+  }
+  #tel-downloader-progress-bar-container .tel-indeterminate > div {
+    animation: none;
+    transform: translateX(90%);
+  }
+  #tel-downloader-progress-bar-container button,
+  #tel-downloader-progress-bar-container .progress > div,
+  .tel-webk-batch-dl,
+  .tel-weba-floating-btn {
+    transition: none !important;
+  }
 }

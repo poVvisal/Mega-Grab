@@ -95,10 +95,14 @@
       button.getClientRects().length > 0;
   };
   let webKDownloadGlyph = "";
+  const uiCore = window.__LGH_UI__;
+  const renderIcon = (name, size = 15, strokeWidth = 2) =>
+    uiCore?.lucideIcon ? uiCore.lucideIcon(name, size, strokeWidth) : "";
   const createWebKDownloadIcon = (buttonIcon = false) =>
     `<span class="tgico tel-download-icon${buttonIcon ? " button-icon" : ""}" aria-hidden="true">${
       webKDownloadGlyph ||
-      '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle" aria-hidden="true" focusable="false"><path d="M12 3v12m-5-5 5 5 5-5M5 16v4h14v-4"/></svg>'
+      renderIcon("download", 18, 2) ||
+      '<svg xmlns="http://www.w3.org/2000/svg" width="1em" height="1em" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" style="vertical-align: middle" aria-hidden="true" focusable="false"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" x2="12" y1="15" y2="3"/></svg>'
     }</span>`;
   const refreshWebKDownloadIcon = () => {
     for (const button of getWebKDownloadButtons(document)) {
@@ -281,6 +285,47 @@
   let saveBlobTimer = null;
   let lastSaveClickAt = 0;
 
+  const inferTelegramFolder = (kindOrFolder, fileName = "", mime = "") => {
+    if (kindOrFolder === "video" || kindOrFolder === "audio" || kindOrFolder === "docs") {
+      return kindOrFolder;
+    }
+    if (kindOrFolder === "image" || kindOrFolder === "photo" || kindOrFolder === "document") {
+      return "docs";
+    }
+    const lowerMime = String(mime || "").toLowerCase();
+    const lowerName = String(fileName || "").toLowerCase();
+    if (lowerMime.startsWith("video/") || /\.(?:mp4|m4v|webm|mov|mkv|ts|avi|3gp)$/.test(lowerName)) {
+      return "video";
+    }
+    if (lowerMime.startsWith("audio/") || /\.(?:mp3|m4a|ogg|oga|opus|aac|wav|flac)$/.test(lowerName)) {
+      return "audio";
+    }
+    return "docs";
+  };
+
+  const registerTelegramDownloadRoute = (url, fileName, folder) =>
+    new Promise((resolve) => {
+      const routeId = `tmd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+      let settled = false;
+      const done = () => {
+        if (settled) return;
+        settled = true;
+        window.removeEventListener("tmd:download-route-ack", onAck);
+        clearTimeout(timer);
+        resolve();
+      };
+      const onAck = (ev) => {
+        if (ev?.detail?.routeId === routeId) done();
+      };
+      const timer = setTimeout(done, 120);
+      window.addEventListener("tmd:download-route-ack", onAck);
+      window.dispatchEvent(
+        new CustomEvent("tmd:register-download-route", {
+          detail: { routeId, url, fileName, folder },
+        })
+      );
+    });
+
   const flushSaveBlobQueue = () => {
     if (!saveBlobQueue.length) {
       saveBlobTimer = null;
@@ -293,29 +338,33 @@
       return;
     }
     saveBlobTimer = null;
-    const { blob, fileName, resolve, reject } = saveBlobQueue.shift();
+    const { blob, fileName, folder, resolve, reject } = saveBlobQueue.shift();
     lastSaveClickAt = Date.now();
-    try {
-      const url = URL.createObjectURL(blob);
-      const anchor = document.createElement("a");
-      anchor.href = url;
-      anchor.download = fileName;
-      document.body.appendChild(anchor);
-      anchor.click();
-      anchor.remove();
-      // Let the browser consume the URL before releasing it.
-      setTimeout(() => URL.revokeObjectURL(url), 60000);
-      resolve();
-    } catch (error) {
-      reject(error);
-    }
-    if (saveBlobQueue.length) {
-      saveBlobTimer = setTimeout(flushSaveBlobQueue, SAVE_CLICK_INTERVAL_MS);
-    }
+    (async () => {
+      try {
+        const url = URL.createObjectURL(blob);
+        const resolvedFolder = inferTelegramFolder(folder, fileName, blob?.type);
+        await registerTelegramDownloadRoute(url, fileName, resolvedFolder);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = fileName;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        // Let the browser consume the URL before releasing it.
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+        resolve();
+      } catch (error) {
+        reject(error);
+      }
+      if (saveBlobQueue.length) {
+        saveBlobTimer = setTimeout(flushSaveBlobQueue, SAVE_CLICK_INTERVAL_MS);
+      }
+    })();
   };
 
-  const saveMediaBlob = (blob, fileName) => new Promise((resolve, reject) => {
-    saveBlobQueue.push({ blob, fileName, resolve, reject });
+  const saveMediaBlob = (blob, fileName, folder = "") => new Promise((resolve, reject) => {
+    saveBlobQueue.push({ blob, fileName, folder, resolve, reject });
     if (saveBlobTimer === null) {
       flushSaveBlobQueue();
     }
@@ -498,7 +547,7 @@
       card.className = "tel-task";
       card.tabIndex = -1;
       card.innerHTML = `
-        <div class="tel-task-heading"><p class="filename" dir="auto"></p><button type="button" data-action="dismiss">&times;</button></div>
+        <div class="tel-task-heading"><p class="filename" dir="auto"></p><button type="button" data-action="dismiss">${renderIcon("x", 14, 2) || "&times;"}</button></div>
         <span class="tel-task-state" role="status" aria-live="polite"></span>
         <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100"><div></div></div>
         <div class="tel-task-meta"><span class="tel-task-progress-label"></span><span class="tel-task-details"></span></div>
@@ -548,9 +597,12 @@
     progress.setAttribute("aria-valuetext", percent !== null ? `${label} ${percent}%` : label);
     const barFill = progress.querySelector("div");
     if (task.state === "downloading" && percent === null) {
+      barFill.style.width = "";
       barFill.style.transform = "";
     } else {
-      barFill.style.transform = `scaleX(${Math.max(0, Math.min(1, (percent ?? 0) / 100))})`;
+      const clampedPct = Math.max(0, Math.min(100, percent ?? 0));
+      barFill.style.width = `${clampedPct}%`;
+      barFill.style.transform = "none";
     }
     const progressLabel = card.querySelector(".tel-task-progress-label");
     if (percent !== null && (task.state === "downloading" || task.state === "saving" || isDone)) {
@@ -657,7 +709,7 @@
         }
         task.state = "saving";
         renderTask(task);
-        await saveMediaBlob(blob, task.fileName);
+        await saveMediaBlob(blob, task.fileName, inferTelegramFolder("", task.fileName, blob.type));
         finishTask(task, "handedOff");
         return;
       }
@@ -690,7 +742,7 @@
       task.state = "saving";
       renderTask(task);
       if (writable) await writable.close();
-      else await saveMediaBlob(new Blob(parts, { type: mime }), task.fileName);
+      else await saveMediaBlob(new Blob(parts, { type: mime }), task.fileName, task.kind);
       finishTask(task, writable ? "completed" : "handedOff");
     } catch (error) {
       if (writable) {
@@ -716,7 +768,7 @@
       });
     }
   };
-  const downloadMedia = (url, kind) => {
+  const downloadMedia = (url, kind, options = {}) => {
     if (typeof url !== "string" || !url) return Promise.resolve();
     const key = `${kind}:${url}`;
     const existing = activeDownloads.get(key);
@@ -735,6 +787,7 @@
       key, url, kind, fileName: getDownloadFileName(url, metadata?.mimeType, kind),
       state: "preparing", received: 0, total: initialTotal, controller: new AbortController(),
       startedAt: performance.now(), renderedAt: 0, renderedBytes: 0, running: false, finished: false,
+      batch: Boolean(options?.batch),
     };
     task.promise = new Promise((resolve) => { task.resolve = resolve; });
     downloadTasks.set(task.id, task);
@@ -748,18 +801,28 @@
       downloadQueue.push(task);
       pumpDownloads();
     };
+    const organizeEnabled = document.documentElement.dataset.lghOrganizeFolders !== "false";
+    const useSavePicker =
+      !task.batch &&
+      !organizeEnabled &&
+      kind !== "image" &&
+      typeof window.showSaveFilePicker === "function" &&
+      window.self === window.top;
     try {
-      if (kind !== "image" && typeof window.showSaveFilePicker === "function" &&
-          window.self === window.top) {
-        // Keep the picker inside the original click, before queueing or fetching.
+      if (useSavePicker) {
+        // Keep the picker inside the original click; gracefully fall back to direct Downloads if gesture expired.
         Promise.resolve(window.showSaveFilePicker({ suggestedName: task.fileName }))
           .then(enqueue, (error) => {
             if (error?.name === "AbortError") finishTask(task, "cancelled");
+            else if (error?.name === "SecurityError" || error?.name === "NotAllowedError") enqueue(null);
             else finishTask(task, "failed", error);
           });
-      } else enqueue(null);
+      } else {
+        enqueue(null);
+      }
     } catch (error) {
-      finishTask(task, "failed", error);
+      if (error?.name === "SecurityError" || error?.name === "NotAllowedError") enqueue(null);
+      else finishTask(task, "failed", error);
     }
     return task.promise;
   };
@@ -814,9 +877,9 @@
     pumpDownloads();
     return task.promise;
   };
-  const tel_download_video = (url) => downloadMedia(url, "video");
-  const tel_download_audio = (url) => downloadMedia(url, "audio");
-  const tel_download_image = (url) => downloadMedia(url, "image");
+  const tel_download_video = (url, options) => downloadMedia(url, "video", options);
+  const tel_download_audio = (url, options) => downloadMedia(url, "audio", options);
+  const tel_download_image = (url, options) => downloadMedia(url, "image", options);
 
   const getMediaSource = (media) =>
     media?.getAttribute("src") ? media.src :
@@ -1234,7 +1297,7 @@
   });
 
   const getCurrentTheme = () => {
-    const attr = document.documentElement.dataset.tmdTheme;
+    const attr = document.documentElement.dataset.lghTheme || document.documentElement.dataset.tmdTheme;
     if (attr === "light" || attr === "dark") return attr;
     if (document.documentElement.classList.contains("night") ||
         document.documentElement.classList.contains("theme-dark")) {
@@ -1247,12 +1310,21 @@
   const syncPanelThemeLabel = (theme = getCurrentTheme()) => {
     if (!panelThemeBtn) return;
     const next = theme === "dark" ? "light" : "dark";
-    panelThemeBtn.textContent = next;
+    const ico = renderIcon(theme === "dark" ? "sun" : "moon", 14, 1.9);
+    if (ico) {
+      panelThemeBtn.innerHTML = ico;
+      panelThemeBtn.classList.add("is-icon-only");
+    } else {
+      panelThemeBtn.textContent = next === "dark" ? "Dark" : "Light";
+      panelThemeBtn.classList.remove("is-icon-only");
+    }
+    panelThemeBtn.title = `Switch to ${next} mode`;
     panelThemeBtn.setAttribute("aria-label", `Switch to ${next} mode`);
   };
   syncPanelThemeLabel();
   panelThemeBtn.onclick = () => {
     const next = getCurrentTheme() === "dark" ? "light" : "dark";
+    document.documentElement.dataset.lghTheme = next;
     document.documentElement.dataset.tmdTheme = next;
     syncPanelThemeLabel(next);
     window.dispatchEvent(new CustomEvent("tmd:set-theme", { detail: { theme: next } }));

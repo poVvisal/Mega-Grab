@@ -65,7 +65,12 @@
         isTop: Boolean(state.isTop),
         frameId: state.frameId ?? 0,
         theme: isValidTheme(state.theme) ? state.theme : getSystemTheme(),
-        settings: state.settings || { prefetchEnabled: true, remuxMp4: true },
+        settings: {
+          prefetchEnabled: state.settings?.prefetchEnabled !== false,
+          remuxMp4: state.settings?.remuxMp4 !== false,
+          downloadSubtitles: state.settings?.downloadSubtitles !== false,
+          organizeFolders: state.settings?.organizeFolders !== false,
+        },
         streams: Array.isArray(state.streams) ? state.streams : [],
         tasks: Array.isArray(state.tasks) ? state.tasks : [],
       });
@@ -101,6 +106,8 @@
         settings: {
           prefetchEnabled: next?.prefetchEnabled !== false,
           remuxMp4: next?.remuxMp4 !== false,
+          downloadSubtitles: next?.downloadSubtitles !== false,
+          organizeFolders: next?.organizeFolders !== false,
         },
       });
     }
@@ -122,6 +129,7 @@
     if (
       msg.type === "lgh:streams-changed" ||
       msg.type === "lgh:task-updated" ||
+      msg.type === "lgh:tasks-changed" ||
       msg.type === "lgh:exec-download" ||
       msg.type === "lgh:exec-cancel" ||
       msg.type === "lgh:exec-pause" ||
@@ -154,6 +162,36 @@
         try {
           api.storage.local.set({ [THEME_KEY]: detail.theme })?.catch?.(() => {});
         } catch {}
+      }
+      return;
+    }
+
+    if (type === "set-settings") {
+      if (detail.settings && typeof detail.settings === "object") {
+        try {
+          api.runtime.sendMessage({
+            type: "lgh:popup-set-settings",
+            settings: detail.settings,
+          })?.catch?.(() => {});
+        } catch {}
+      }
+      return;
+    }
+
+    if (type === "register-download-route") {
+      try {
+        api.runtime.sendMessage({
+          type: "lgh:register-download-route",
+          url: detail.url || "",
+          fileName: detail.fileName || "",
+          folder: detail.folder || "",
+        })?.then?.(() => {
+          if (detail.routeId) emitToMain("download-route-ack", { routeId: detail.routeId });
+        })?.catch?.(() => {
+          if (detail.routeId) emitToMain("download-route-ack", { routeId: detail.routeId });
+        });
+      } catch {
+        if (detail.routeId) emitToMain("download-route-ack", { routeId: detail.routeId });
       }
       return;
     }
@@ -212,6 +250,15 @@
         api.runtime.sendMessage({
           type: type === "pause-download" ? "lgh:pause-download" : "lgh:resume-download",
           taskId: detail.taskId,
+        })?.catch?.(() => {});
+      } catch {}
+      return;
+    }
+
+    if (type === "pause-all" || type === "resume-all") {
+      try {
+        api.runtime.sendMessage({
+          type: type === "pause-all" ? "lgh:pause-all" : "lgh:resume-all",
         })?.catch?.(() => {});
       } catch {}
       return;
