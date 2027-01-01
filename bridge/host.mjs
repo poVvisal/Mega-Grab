@@ -18,12 +18,13 @@ import { MSG_TYPES, PROTOCOL_VERSION } from "./protocol.mjs";
 import { createFrameDecoder, writeNativeMessage } from "./native-framing.mjs";
 import { createProcessManager } from "./process-manager.mjs";
 import { createToolInstaller, INSTALLABLE_TOOLS } from "./tool-installer.mjs";
+import { loadDevice, extractKeys } from "./cdm-sidecar.mjs";
 
 export const HOST_VERSION = "1.1.0";
 export const DEFAULT_HTTP_PORT = 17890;
 
 export function createHostHandler(pm, send) {
-  return function handleMessage(msg) {
+  return async function handleMessage(msg) {
     if (!msg || typeof msg !== "object") {
       send({ type: MSG_TYPES.ERROR, code: "INVALID_MESSAGE", message: "Message must be a JSON object." });
       return;
@@ -64,6 +65,21 @@ export function createHostHandler(pm, send) {
     }
 
     if (msg.type === MSG_TYPES.DOWNLOAD_REQUEST) {
+      if (msg.licenseResponseB64 && !msg.keyMaterial?.length) {
+        try {
+          const device = await loadDevice();
+          msg.keyMaterial = await extractKeys(msg.licenseResponseB64, device);
+        } catch (err) {
+          console.error("[host] Key derivation failed:", err?.message || err);
+          send({
+            type: MSG_TYPES.ERROR,
+            requestId,
+            code: "KEY_DERIVATION_FAILED",
+            message: err?.message || "Key derivation failed",
+          });
+          return;
+        }
+      }
       pm.spawnDownload(msg, (event) => {
         send(event);
       });

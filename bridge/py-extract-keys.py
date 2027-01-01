@@ -1,57 +1,48 @@
 #!/usr/bin/env python3
-"""Load a .wvd device, parse a Widevine license from stdin (base64),
-and print CONTENT keys as `kid:key` lines to stdout."""
+"""
+Parse a Widevine license response and print KID:KEY lines to stdout.
 
+Usage:
+    python3 py-extract-keys.py /path/to/device.wvd < license.bin
+
+Requires:
+    pip install pywidevine
+"""
 import sys
-import base64
-from pywidevine.cdm import Cdm
-from pywidevine.device import Device
 
 
-def main():
+def main() -> int:
     if len(sys.argv) < 2:
-        print("Usage: py-extract-keys.py <device.wvd>", file=sys.stderr)
-        sys.exit(1)
+        sys.stderr.write(
+            "Usage: py-extract-keys.py <device.wvd> < license.bin\n"
+        )
+        return 1
 
     wvd_path = sys.argv[1]
-    try:
-        device = Device.load(wvd_path)
-    except Exception as e:
-        print(f"Failed to load device {wvd_path}: {e}", file=sys.stderr)
-        sys.exit(2)
+    license_bytes = sys.stdin.buffer.read()
 
+    if not license_bytes:
+        sys.stderr.write("No license bytes received on stdin\n")
+        return 1
+
+    from pywidevine.cdm import Cdm
+    from pywidevine.device import Device
+
+    device = Device.load(wvd_path)
     cdm = Cdm.from_device(device)
     session_id = cdm.open()
 
     try:
-        license_b64 = sys.stdin.read().strip()
-        if not license_b64:
-            print("Empty license input on stdin", file=sys.stderr)
-            sys.exit(3)
-
-        try:
-            license_bytes = base64.b64decode(license_b64)
-        except Exception as e:
-            print(f"Failed to base64-decode license: {e}", file=sys.stderr)
-            sys.exit(4)
-
         cdm.parse_license(session_id, license_bytes)
-
-        printed = 0
         for key in cdm.get_keys(session_id):
-            if key.type == "CONTENT":
-                print(f"{key.kid.hex}:{key.key.hex()}")
-                printed += 1
-
-        if printed == 0:
-            print("No CONTENT keys found in license", file=sys.stderr)
-            sys.exit(5)
+            sys.stdout.write(
+                f"{key.kid.hex()}:{key.key.hex()}\n"
+            )
     finally:
-        try:
-            cdm.close(session_id)
-        except Exception:
-            pass
+        cdm.close(session_id)
+
+    return 0
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())

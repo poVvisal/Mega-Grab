@@ -45,6 +45,7 @@ const REQUIRED_RUNTIME_FILES = [
   "shared/subtitles.js",
   "shared/filename-template.js",
   "shared/eme-hook.js",
+  "shared/playready-blocker.js",
   "social/facebook.js",
   "social/adapters.js",
   "dash.js",
