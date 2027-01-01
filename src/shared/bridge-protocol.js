@@ -35,6 +35,7 @@
   const HEX_RE = /^[0-9a-fA-F]{16,64}$/;
   const CONTROL_CHAR_RE = /[\x00-\x1f\x7f]/;
   const SHELL_META_RE = /[`$;|&><(){}!*?"']/;
+  const WIN_RESERVED_RE = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i;
   const SENSITIVE_HEADER_RE = /^(authorization|cookie|set-cookie|proxy-authorization|x-.*(auth|token|key|sign|session|ticket))$/i;
 
   function assertSafeControlFree(str, label) {
@@ -49,44 +50,60 @@
   /**
    * Strictly validates a save-name stem for N_m3u8DL-RE (`--save-name`).
    * Rejects path traversal (`..`), path separators (`/` or `\`), control chars,
-   * and shell metacharacters.
+   * and shell metacharacters; normalizes Unicode NFC and guards Windows device names.
    */
   function sanitizeSaveName(rawName) {
     if (typeof rawName !== "string") {
       throw new Error("Invalid saveName: must be a string");
     }
-    const trimmed = rawName.trim();
-    if (!trimmed) {
+    let name = rawName.normalize("NFC").trim();
+    if (!name) {
       throw new Error("Invalid saveName: cannot be empty");
     }
-    if (CONTROL_CHAR_RE.test(trimmed)) {
+    if (CONTROL_CHAR_RE.test(name)) {
       throw new Error("Invalid saveName: contains control characters");
     }
-    if (trimmed.includes("..") || trimmed.includes("/") || trimmed.includes("\\")) {
+    if (name.includes("..") || name.includes("/") || name.includes("\\")) {
       throw new Error("Invalid saveName: path separators or traversal are forbidden");
     }
-    if (SHELL_META_RE.test(trimmed)) {
+    if (SHELL_META_RE.test(name) || name.includes(":")) {
       throw new Error("Invalid saveName: shell metacharacters are forbidden");
     }
-    if (trimmed.length > 180) {
-      throw new Error("Invalid saveName: exceeds 180 characters");
+    name = name
+      .replace(/\s+/g, " ")
+      .replace(/_{2,}/g, "_")
+      .replace(/^[\s._]+|[\s._]+$/g, "");
+    if (!name) {
+      throw new Error("Invalid saveName: cannot be empty");
     }
-    return trimmed;
+    if (name.length > 120) {
+      throw new Error("Invalid saveName: exceeds 120 characters");
+    }
+    if (WIN_RESERVED_RE.test(name)) {
+      name = `_${name}`;
+    }
+    return name;
   }
 
   /**
    * Best-effort safe stem builder for UI/page titles before sending to Bridge.
+   * Normalizes Unicode NFC, strips filesystem/shell-unsafe characters, caps at
+   * 120 chars, and prefixes Windows reserved device names (`CON`, `NUL`, etc.).
    */
   function toSafeSaveName(rawTitle, fallback = "mega-grab-video") {
-    const cleaned = String(rawTitle || "")
-      .replace(/[\x00-\x1f\x7f]/g, " ")
+    let cleaned = String(rawTitle == null ? "" : rawTitle)
+      .normalize("NFC")
+      .replace(/[\x00-\x1f\x7f]+/g, "")
       .replace(/\.\.+/g, "_")
-      .replace(/[\\/]+/g, "_")
-      .replace(/[`$;|&><(){}!*?"':]+/g, "_")
+      .replace(/[<>:"/\\|?*`$;|&(){}!']+/g, "")
       .replace(/\s+/g, " ")
-      .trim()
-      .replace(/^[._\s]+|[._\s]+$/g, "")
-      .slice(0, 140);
+      .replace(/_{2,}/g, "_")
+      .replace(/^[\s._]+|[\s._]+$/g, "")
+      .slice(0, 120)
+      .replace(/[\s._]+$/g, "");
+    if (WIN_RESERVED_RE.test(cleaned)) {
+      cleaned = `_${cleaned}`;
+    }
     return cleaned || fallback;
   }
 
@@ -116,7 +133,8 @@
 
     if (entry && typeof entry === "object") {
       const rawKid = entry.kid == null ? "" : String(entry.kid).trim();
-      const rawKey = entry.key == null ? "" : String(entry.key).trim();
+      const rawKeyVal = entry.key !== undefined ? entry.key : entry.k;
+      const rawKey = rawKeyVal == null ? "" : String(rawKeyVal).trim();
       if (!rawKey || !HEX_RE.test(rawKey) || rawKey.length % 2 !== 0) {
         throw new Error("Invalid keyMaterial object: key must be even-length hex (16..64 chars)");
       }
@@ -226,21 +244,15 @@
     };
   }
 
+  function keyLines(keyMaterial) {
+    return normalizeKeyMaterial(keyMaterial).map((km) =>
+      km.kid ? `${km.kid}:${km.key}` : km.key
+    );
+  }
+
   function buildN_m3u8DLArgs(task, capabilities = {}) {
     const req = validateDownloadRequest(task);
     const args = [req.url, "--auto-select", "--no-ansi-color"];
-
-    for (const km of req.keyMaterial) {
-      args.push("--key", km.kid ? `${km.kid}:${km.key}` : km.key);
-    }
-
-    for (const [k, v] of Object.entries(req.headers)) {
-      args.push("-H", `${k}: ${v}`);
-    }
-
-    if (req.saveName) {
-      args.push("--save-name", req.saveName);
-    }
 
     const saveDir = req.options.saveDir || capabilities.defaultSaveDir || ".";
     args.push("--save-dir", saveDir);
@@ -248,6 +260,18 @@
     const tmpDir = req.options.tmpDir || capabilities.defaultTmpDir || "";
     if (tmpDir) {
       args.push("--tmp-dir", tmpDir);
+    }
+
+    if (req.saveName) {
+      args.push("--save-name", req.saveName);
+    }
+
+    for (const [k, v] of Object.entries(req.headers)) {
+      args.push("-H", `${k}: ${v}`);
+    }
+
+    for (const line of keyLines(req.keyMaterial)) {
+      args.push("--key", line);
     }
 
     if (req.options.downloadSubtitles !== false) {
@@ -329,14 +353,23 @@
     return out;
   }
 
+  function shellQuote(value, single = true) {
+    const s = String(value == null ? "" : value);
+    return single
+      ? `'${s.replace(/'/g, "'\\''")}'`
+      : `"${s.replace(/"/g, '\\"')}"`;
+  }
+
   function quoteArg(arg, shell) {
-    const s = String(arg ?? "");
+    const s = String(arg == null ? "" : arg);
+    if (/^[A-Za-z0-9._:/\\=-]+$/.test(s)) return s;
     if (shell === "powershell") {
-      if (/^[A-Za-z0-9._:/\\-]+$/.test(s)) return s;
       return `'${s.replace(/'/g, "''")}'`;
     }
-    if (/^[A-Za-z0-9._:/\\-]+$/.test(s)) return s;
-    return `'${s.replace(/'/g, "'\\''")}'`;
+    if (shell === "cmd") {
+      return shellQuote(s, false);
+    }
+    return shellQuote(s, true);
   }
 
   function formatShellCommand(binary, args, { shell = "posix", redact = true } = {}) {
@@ -430,12 +463,14 @@
     sanitizeSaveName,
     toSafeSaveName,
     normalizeKeyMaterial,
+    keyLines,
     sanitizeHeaders,
     validateDownloadRequest,
     buildN_m3u8DLArgs,
     redactArgs,
     collectTaskSecrets,
     redactString,
+    shellQuote,
     formatShellCommand,
     parseProgressLine,
     stripSecretsFromRecord,

@@ -33,7 +33,7 @@ Sharing one pure IIFE across extension contexts (Chrome MV3 `importScripts`, Fir
 
 ## Connected to
 
-- **owns:** `BRIDGE_HOST_NAME` (`com.megagrab.bridge`), `MSG_TYPES` (including `BINARY_NOT_FOUND`), `buildN_m3u8DLArgs`, `redactArgs`, `parseProgressLine`, `sanitizeSaveName`.
+- **owns:** `BRIDGE_HOST_NAME` (`com.megagrab.bridge`), `MSG_TYPES` (including `BINARY_NOT_FOUND`), `keyLines`, `buildN_m3u8DLArgs`, `redactArgs`, `shellQuote`, `formatShellCommand`, `parseProgressLine`, `sanitizeSaveName`.
 - **owned-by:** Loaded by `src/background.js`, `manifests/firefox.json`, `src/popup.html`, and `bridge/protocol.mjs`.
 - **joins:** `src/bridge-client.js`, `bridge/process-manager.mjs`, `bridge/host.mjs`, `src/popup.js`, `src/ui.js`.
 - **looks-like-but-is-not:** `src/bridge.js` (`ISOLATED` content script relay, not the Native Messaging protocol schema).

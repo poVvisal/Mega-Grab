@@ -12,10 +12,12 @@ import {
   sanitizeSaveName,
   toSafeSaveName,
   normalizeKeyMaterial,
+  keyLines,
   validateDownloadRequest,
   buildN_m3u8DLArgs,
   redactArgs,
   redactString,
+  shellQuote,
   formatShellCommand,
   parseProgressLine,
   stripSecretsFromRecord,
@@ -73,6 +75,17 @@ describe("Phase 5.1: Shared Bridge Protocol & Redaction", () => {
       kid: "",
       key: "0123456789abcdef0123456789abcdef",
     });
+    // Also accept { kid, k } objects via keyLines()
+    assert.deepEqual(
+      keyLines([
+        { kid: "00112233445566778899aabbccddeeff", k: "ffeeddccbbaa99887766554433221100" },
+        "0123456789abcdef0123456789abcdef",
+      ]),
+      [
+        "00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100",
+        "0123456789abcdef0123456789abcdef",
+      ]
+    );
     assert.throws(() => normalizeKeyMaterial("not-hex;rm -rf /"), /Invalid keyMaterial/);
     assert.throws(() => normalizeKeyMaterial("abc"), /Invalid keyMaterial/);
   });
@@ -115,6 +128,11 @@ describe("Phase 5.1: Shared Bridge Protocol & Redaction", () => {
     assert.ok(argsWithFfmpeg.includes("-M") && argsWithFfmpeg.includes("format=mp4"));
     assert.ok(argsWithFfmpeg.includes("-ss") && argsWithFfmpeg.includes("all"));
     assert.ok(argsWithFfmpeg.includes("00112233445566778899aabbccddeeff:ffeeddccbbaa99887766554433221100"));
+    // Verify deterministic arg ordering: --save-dir -> --save-name -> -H -> --key -> -ss -> -M
+    assert.ok(argsWithFfmpeg.indexOf("--save-dir") < argsWithFfmpeg.indexOf("--save-name"));
+    assert.ok(argsWithFfmpeg.indexOf("--save-name") < argsWithFfmpeg.indexOf("-H"));
+    assert.ok(argsWithFfmpeg.indexOf("-H") < argsWithFfmpeg.indexOf("--key"));
+    assert.ok(argsWithFfmpeg.indexOf("--key") < argsWithFfmpeg.indexOf("-M"));
 
     const argsWithoutFfmpeg = buildN_m3u8DLArgs(task, { hasFfmpeg: false });
     assert.equal(argsWithoutFfmpeg.includes("-M"), false);
@@ -133,6 +151,15 @@ describe("Phase 5.1: Shared Bridge Protocol & Redaction", () => {
     const psCmd = formatShellCommand("N_m3u8DL-RE", argsWithFfmpeg, { shell: "powershell", redact: true });
     assert.equal(psCmd.includes("ffeeddccbbaa99887766554433221100"), false);
     assert.ok(psCmd.includes("--auto-select"));
+
+    // Platform-aware shellQuote (POSIX single quotes prevent $ expansion; cmd uses double quotes)
+    assert.equal(shellQuote("https://a.com/$foo", true), "'https://a.com/$foo'");
+    assert.equal(shellQuote("it's", true), "'it'\\''s'");
+    assert.equal(shellQuote('say "hi"', false), '"say \\"hi\\""');
+    const posixCmd = formatShellCommand("N_m3u8DL-RE", ["https://a.com/$var?x=1"], { shell: "posix" });
+    assert.ok(posixCmd.includes("'https://a.com/$var?x=1'"));
+    const cmdCmd = formatShellCommand("N_m3u8DL-RE", ["https://a.com/test?x=1"], { shell: "cmd" });
+    assert.ok(cmdCmd.includes('"https://a.com/test?x=1"'));
   });
 
   it("parses N_m3u8DL-RE stdout progress lines without confusing bitrate for transfer speed", () => {
@@ -174,7 +201,12 @@ describe("Phase 5.2: sanitizeSaveName & Native Messaging Framing", () => {
     for (const bad of badNames) {
       assert.throws(() => sanitizeSaveName(bad), /Invalid saveName/, `Expected rejection for ${bad}`);
     }
-    assert.equal(toSafeSaveName("../My: Lesson | Part 1?"), "My_ Lesson _ Part 1");
+    // Windows reserved device names & Unicode NFC normalization
+    assert.equal(sanitizeSaveName("CON"), "_CON");
+    assert.equal(sanitizeSaveName("nul"), "_nul");
+    assert.equal(sanitizeSaveName("COM1"), "_COM1");
+    assert.equal(toSafeSaveName("AUX"), "_AUX");
+    assert.equal(toSafeSaveName("../My: Lesson | Part 1?"), "My Lesson Part 1");
   });
 
   it("enforces MAX_FRAME_BYTES = 1048576 and rejects oversize frames with FRAME_TOO_LARGE", () => {
