@@ -93,6 +93,7 @@
     let folder = "";
     let mime = "application/octet-stream";
     let organizeFolders = true;
+    let expectedSize = 0;
     let chunks = [];
     let totalBytes = 0;
     let directSession = null;
@@ -129,6 +130,7 @@
         folder = String(msg.folder || "");
         mime = String(msg.mime || "application/octet-stream");
         organizeFolders = msg.organizeFolders !== false;
+        expectedSize = typeof msg.expectedSize === "number" && msg.expectedSize > 0 ? msg.expectedSize : 0;
         chunks = [];
         totalBytes = 0;
         abortDirectWritable();
@@ -158,6 +160,21 @@
       }
 
       if (msg.type === "end") {
+        const finalExpected =
+          typeof msg.expectedSize === "number" && msg.expectedSize > 0
+            ? msg.expectedSize
+            : expectedSize;
+        if (finalExpected > 0 && totalBytes !== finalExpected) {
+          chunks = [];
+          abortDirectWritable();
+          safePost({
+            type: "done",
+            saveId,
+            ok: false,
+            error: `Incomplete blob transfer (${totalBytes}/${finalExpected} bytes)`,
+          });
+          return;
+        }
         if (directSession?.writable) {
           const session = directSession;
           directSession = null;

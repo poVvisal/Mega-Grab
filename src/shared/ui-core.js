@@ -75,6 +75,9 @@
     chevronsDownUp: '<path d="m7 20 5-5 5 5"/><path d="m7 4 5 5 5-5"/>',
     copy: '<rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
     image: '<rect width="18" height="18" x="3" y="3" rx="2" ry="2"/><circle cx="9" cy="9" r="2"/><path d="m21 15-3.086-3.086a2 2 0 0 0-2.828 0L6 21"/>',
+    terminal: '<polyline points="4 17 10 11 4 5"/><line x1="12" x2="20" y1="19" y2="19"/>',
+    key: '<circle cx="7.5" cy="15.5" r="5.5"/><path d="m21 2-9.6 9.6"/><path d="m15.5 7.5 3 3L22 7l-3-3"/>',
+    lock: '<rect width="18" height="11" x="3" y="11" rx="2" ry="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
   };
 
   function lucideIcon(name, size = 16, strokeWidth = 2) {
@@ -135,7 +138,8 @@
 
   function isBelowMinSize(stream) {
     const cat = getStreamCategory(stream);
-    if (cat === "file") return false;
+    if (cat === "file" || cat === "image") return false;
+    if (stream?.isSocial || stream?.isActivePost) return false;
     if (Number(stream?.durationSec) > 30) return false;
     const est = estimateStreamBytes(stream, stream.defaultVariantId || null);
     if (!est || est <= 0) return false;
@@ -160,15 +164,18 @@
   }
 
   function sortStreamsByPriority(list) {
-    const order = { video: 0, audio: 1, file: 2 };
+    const order = { video: 0, image: 1, audio: 2, file: 3 };
     return (Array.isArray(list) ? list : []).slice().sort((a, b) => {
+      const aAct = a?.isActivePost ? 1 : 0;
+      const bAct = b?.isActivePost ? 1 : 0;
+      if (aAct !== bAct) return bAct - aAct;
       const ca = order[getStreamCategory(a)] ?? 9;
       const cb = order[getStreamCategory(b)] ?? 9;
       if (ca !== cb) return ca - cb;
       if (ca === 0) {
-        const aIsHls = a.kind === "hls" ? 1 : 0;
-        const bIsHls = b.kind === "hls" ? 1 : 0;
-        if (aIsHls !== bIsHls) return bIsHls - aIsHls;
+        const aIsAdaptive = (a.kind === "hls" || a.kind === "dash") ? 1 : 0;
+        const bIsAdaptive = (b.kind === "hls" || b.kind === "dash") ? 1 : 0;
+        if (aIsAdaptive !== bIsAdaptive) return bIsAdaptive - aIsAdaptive;
         const aEst = estimateStreamBytes(a, a.defaultVariantId);
         const bEst = estimateStreamBytes(b, b.defaultVariantId);
         if (aEst !== bEst) return bEst - aEst;

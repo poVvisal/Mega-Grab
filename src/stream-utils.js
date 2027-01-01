@@ -635,6 +635,346 @@
     return out;
   }
 
+  // =========================================================================
+  // 7. HTTP RANGE-VERDICT STATE MACHINE (RFC 9110)
+  // =========================================================================
+
+  function parseContentRange(header) {
+    if (typeof header !== "string" || !header) return null;
+    const m = /bytes\s+(?:(\d+)-(\d+)|\*)\/(\d+|\*)/i.exec(header.trim());
+    if (!m) return null;
+    const hasRange = m[1] !== undefined && m[2] !== undefined;
+    const start = hasRange ? parseInt(m[1], 10) : null;
+    const end = hasRange ? parseInt(m[2], 10) : null;
+    const total = m[3] === "*" ? null : parseInt(m[3], 10);
+    if (hasRange && (!Number.isFinite(start) || !Number.isFinite(end) || end < start)) {
+      return null;
+    }
+    if (total !== null && (!Number.isFinite(total) || total < 0)) return null;
+    return { start, end, total };
+  }
+
+  /**
+   * Authoritative verdict for ranged HTTP responses (resume / parallel part / item range).
+   * Returns { verdict: "WRITE"|"APPEND"|"FINISHED"|"RESTART"|"REJECT", start, end, total, reason }.
+   */
+  function evaluateRangeResponse(opts = {}) {
+    const mode = opts.mode || "part"; // "resume" | "part" | "item"
+    const status = Number(opts.status || 0);
+    const expectedStart = Number.isFinite(opts.expectedStart) ? opts.expectedStart : 0;
+    const expectedEnd = Number.isFinite(opts.expectedEnd) ? opts.expectedEnd : null;
+    const expectedTotal = Number.isFinite(opts.expectedTotal) ? opts.expectedTotal : null;
+    const contentLength = Number.isFinite(opts.contentLength) ? opts.contentLength : null;
+    const cr = typeof opts.contentRange === "string"
+      ? parseContentRange(opts.contentRange)
+      : (opts.contentRange || null);
+
+    if (status === 416) {
+      if (mode === "resume" && cr && cr.total !== null && expectedStart >= cr.total) {
+        return { verdict: "FINISHED", start: expectedStart, end: cr.total - 1, total: cr.total, reason: "already-complete-416" };
+      }
+      return { verdict: "REJECT", start: null, end: null, total: cr?.total ?? null, reason: "range-not-satisfiable" };
+    }
+
+    if (status === 200) {
+      if (expectedStart === 0 && expectedEnd === null) {
+        return { verdict: "WRITE", start: 0, end: contentLength !== null ? contentLength - 1 : null, total: contentLength, reason: "full-200-from-zero" };
+      }
+      // Server ignored Range header and sent full body instead of 206.
+      return { verdict: "RESTART", start: 0, end: contentLength !== null ? contentLength - 1 : null, total: contentLength, reason: "server-ignored-range-200" };
+    }
+
+    if (status === 206) {
+      if (!cr || cr.start === null || cr.end === null) {
+        return { verdict: "REJECT", start: null, end: null, total: null, reason: "missing-content-range" };
+      }
+      if (expectedTotal !== null && cr.total !== null && cr.total !== expectedTotal) {
+        return { verdict: "REJECT", start: cr.start, end: cr.end, total: cr.total, reason: "total-length-mismatch" };
+      }
+      const rangeSpan = cr.end - cr.start + 1;
+      if (contentLength !== null && contentLength !== rangeSpan) {
+        return { verdict: "REJECT", start: cr.start, end: cr.end, total: cr.total, reason: "content-length-mismatch" };
+      }
+      if (cr.start !== expectedStart) {
+        return { verdict: "REJECT", start: cr.start, end: cr.end, total: cr.total, reason: "range-start-mismatch" };
+      }
+      if (expectedEnd !== null && cr.end > expectedEnd) {
+        return { verdict: "REJECT", start: cr.start, end: cr.end, total: cr.total, reason: "range-end-overflow" };
+      }
+      if (mode === "resume") {
+        if (cr.total !== null && cr.end + 1 >= cr.total) {
+          return { verdict: "FINISHED", start: cr.start, end: cr.end, total: cr.total, reason: "resume-final-chunk" };
+        }
+        return { verdict: "APPEND", start: cr.start, end: cr.end, total: cr.total, reason: "resume-append-chunk" };
+      }
+      return { verdict: "WRITE", start: cr.start, end: cr.end, total: cr.total, reason: "valid-206-part" };
+    }
+
+    return { verdict: "REJECT", start: null, end: null, total: null, reason: `unexpected-status-${status}` };
+  }
+
+  // =========================================================================
+  // 8. DRM DETECTION (DETECT-AND-LABEL ONLY — NO CIRCUMVENTION)
+  // =========================================================================
+
+  const DRM_SCHEME_SYSTEMS = [
+    [/edef8ba9-79d6-4ace-a3c8-27dcd51d21ed/i, "Widevine"],
+    [/9a04f079-9840-4286-ab92-e65be0885f95/i, "PlayReady"],
+    [/94ce86fb-07ff-4f43-adb8-93d2fa968ca2|com\.apple\.streamingkeydelivery/i, "FairPlay"],
+    [/e2719d58-a985-b3c9-781a-b030af78d30e|1077efec-c0b2-4d02-ace3-3c1e52e2fb4b/i, "ClearKey"],
+    [/urn:mpeg:dash:mp4protection:2011/i, "CENC"],
+  ];
+
+  function detectManifestDrm(text) {
+    if (typeof text !== "string" || !text) {
+      return { protected: false, systems: [], reason: "" };
+    }
+    const systems = new Set();
+    const format = classifyManifest(text);
+
+    if (format === "hls" || /#EXT-X-KEY:/i.test(text) || /#EXT-X-SESSION-KEY:/i.test(text)) {
+      const keyLines = text.match(/#EXT-X-(?:SESSION-)?KEY:[^\r\n]+/gi) || [];
+      for (const line of keyLines) {
+        const methodMatch = /METHOD=([^,\s]+)/i.exec(line);
+        const method = methodMatch ? methodMatch[1].toUpperCase() : "";
+        // AES-128 with identity/no KEYFORMAT is standard clear-key HLS supported by Mega Grab
+        if (method === "SAMPLE-AES" || method === "SAMPLE-AES-CTR" || method === "SAMPLE-AES-CENC") {
+          systems.add(method);
+        }
+        for (const [re, name] of DRM_SCHEME_SYSTEMS) {
+          if (re.test(line)) systems.add(name);
+        }
+      }
+    }
+
+    if (format === "dash" || /<ContentProtection\b/i.test(text)) {
+      const cpTags = text.match(/<ContentProtection\b[^>]*>/gi) || [];
+      for (const tag of cpTags) {
+        let matched = false;
+        for (const [re, name] of DRM_SCHEME_SYSTEMS) {
+          if (re.test(tag)) {
+            systems.add(name);
+            matched = true;
+          }
+        }
+        if (!matched && /cenc:default_KID|schemeIdUri/i.test(tag)) {
+          systems.add("DRM");
+        }
+      }
+    }
+
+    const list = Array.from(systems);
+    return {
+      protected: list.length > 0,
+      systems: list,
+      reason: list.length > 0 ? `DRM protected (${list.join(", ")})` : "",
+    };
+  }
+
+  function detectMp4Drm(buffer) {
+    if (!buffer) return { protected: false, systems: [], reason: "" };
+    const bytes = buffer instanceof Uint8Array
+      ? buffer
+      : new Uint8Array(buffer instanceof ArrayBuffer ? buffer : buffer.buffer, buffer.byteOffset || 0, buffer.byteLength || 0);
+    if (bytes.byteLength < 16) return { protected: false, systems: [], reason: "" };
+
+    const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+    const systems = new Set();
+    const CONTAINER_BOXES = new Set(["moov", "trak", "mdia", "minf", "stbl", "edts", "moof", "traf", "mvex"]);
+    const FULL_BOX_CONTAINERS = new Set(["stsd"]);
+    const DRM_BOXES = new Set(["pssh", "encv", "enca", "sinf", "schm"]);
+
+    function readFourCC(off) {
+      return String.fromCharCode(bytes[off], bytes[off + 1], bytes[off + 2], bytes[off + 3]);
+    }
+
+    function scanRange(start, end, depth) {
+      if (depth > 8) return;
+      let off = start;
+      while (off + 8 <= end) {
+        let size = view.getUint32(off, false);
+        const type = readFourCC(off + 4);
+        let hdrSize = 8;
+        if (size === 1) {
+          if (off + 16 > end) break;
+          const hi = view.getUint32(off + 8, false);
+          const lo = view.getUint32(off + 12, false);
+          size = hi * 0x100000000 + lo;
+          hdrSize = 16;
+        } else if (size === 0) {
+          size = end - off;
+        }
+        if (size < hdrSize || off + size > end) break;
+
+        if (DRM_BOXES.has(type)) {
+          systems.add(type === "pssh" ? "CENC/PSSH" : type.toUpperCase());
+        } else if (CONTAINER_BOXES.has(type)) {
+          scanRange(off + hdrSize, off + size, depth + 1);
+        } else if (FULL_BOX_CONTAINERS.has(type) && off + hdrSize + 8 <= off + size) {
+          scanRange(off + hdrSize + 8, off + size, depth + 1);
+        }
+        off += size;
+      }
+    }
+
+    scanRange(0, Math.min(bytes.byteLength, 2 * 1024 * 1024), 0);
+    const list = Array.from(systems);
+    return {
+      protected: list.length > 0,
+      systems: list,
+      reason: list.length > 0 ? `Protected MP4 (${list.join(", ")})` : "",
+    };
+  }
+
+  // =========================================================================
+  // 9. BCP-47 FUZZY LANGUAGE MATCHING & SUBTITLE RANKING
+  // =========================================================================
+
+  const ISO639_ALIASES = Object.freeze({
+    eng: "en", spa: "es", fra: "fr", fre: "fr", deu: "de", ger: "de",
+    ita: "it", por: "pt", rus: "ru", jpn: "ja", kor: "ko", zho: "zh",
+    chi: "zh", cmn: "zh", yue: "zh", ara: "ar", hin: "hi", tur: "tr",
+    vie: "vi", tha: "th", ind: "id", nld: "nl", dut: "nl", pol: "pl",
+    swe: "sv", nor: "no", dan: "da", fin: "fi", ces: "cs", cze: "cs",
+    ell: "el", gre: "el", heb: "he", hun: "hu", ron: "ro", rum: "ro",
+    ukr: "uk", msa: "ms", may: "ms", fil: "tl", tgl: "tl", khm: "km",
+    english: "en", spanish: "es", french: "fr", german: "de",
+    italian: "it", portuguese: "pt", russian: "ru", japanese: "ja",
+    korean: "ko", chinese: "zh", arabic: "ar", vietnamese: "vi",
+    thai: "th", indonesian: "id", khmer: "km",
+  });
+
+  function normalizeLanguageTag(tag) {
+    if (typeof tag !== "string") return { raw: "", primary: "", region: "", script: "" };
+    const clean = tag.trim().toLowerCase().replace(/_/g, "-");
+    if (!clean) return { raw: "", primary: "", region: "", script: "" };
+    const parts = clean.split("-").filter(Boolean);
+    const primary = ISO639_ALIASES[parts[0]] || parts[0];
+    let script = "";
+    let region = "";
+    for (let i = 1; i < parts.length; i++) {
+      const p = parts[i];
+      if (!script && p.length === 4 && /^[a-z]{4}$/.test(p)) script = p;
+      else if (!region && (p.length === 2 || /^\d{3}$/.test(p))) region = p;
+    }
+    return { raw: clean, primary, region, script };
+  }
+
+  /**
+   * Returns match score: 100 exact, 85 primary+region, 70 primary-only, 0 no match.
+   */
+  function matchLanguageTag(candidateTag, preferredTag) {
+    const a = normalizeLanguageTag(candidateTag);
+    const b = normalizeLanguageTag(preferredTag);
+    if (!a.primary || !b.primary) return 0;
+    if (a.raw === b.raw) return 100;
+    if (a.primary !== b.primary) return 0;
+    if (b.region && a.region === b.region) return 85;
+    if (b.script && a.script === b.script) return 80;
+    return 70;
+  }
+
+  function isSdhSubtitleTrack(track) {
+    const hay = `${track?.label || ""} ${track?.name || ""} ${track?.lang || ""} ${track?.url || ""}`;
+    return /\b(sdh|cc|closed[\s_-]?captions?|hearing[\s_-]?impaired|hi)\b/i.test(hay);
+  }
+
+  function rankSubtitleTracks(tracks, preferredLang = "en", opts = {}) {
+    if (!Array.isArray(tracks) || tracks.length === 0) return [];
+    const preferSdh = Boolean(opts.preferSdh);
+    return tracks
+      .map((track, idx) => {
+        const langScore = matchLanguageTag(track?.lang || track?.language || track?.label || "", preferredLang);
+        const sdh = isSdhSubtitleTrack(track);
+        const sdhAdj = sdh === preferSdh ? 4 : 0;
+        const defaultAdj = track?.default ? 2 : 0;
+        return { track, idx, score: langScore + sdhAdj + defaultAdj };
+      })
+      .sort((a, b) => (b.score - a.score) || (a.idx - b.idx))
+      .map((item) => item.track);
+  }
+
+  // =========================================================================
+  // 10. IMAGE MAGIC-BYTE & DIMENSION INSPECTION (ZERO-DECODE)
+  // =========================================================================
+
+  function identifyImageFormat(buffer) {
+    if (!buffer) return null;
+    const b = buffer instanceof Uint8Array
+      ? buffer
+      : new Uint8Array(buffer instanceof ArrayBuffer ? buffer : buffer.buffer, buffer.byteOffset || 0, buffer.byteLength || 0);
+    if (b.byteLength < 12) return null;
+    if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return { format: "jpeg", mime: "image/jpeg", ext: "jpg" };
+    if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47 && b[4] === 0x0d && b[5] === 0x0a && b[6] === 0x1a && b[7] === 0x0a) {
+      return { format: "png", mime: "image/png", ext: "png" };
+    }
+    if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x38 && (b[4] === 0x37 || b[4] === 0x39) && b[5] === 0x61) {
+      return { format: "gif", mime: "image/gif", ext: "gif" };
+    }
+    if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57 && b[9] === 0x45 && b[10] === 0x42 && b[11] === 0x50) {
+      return { format: "webp", mime: "image/webp", ext: "webp" };
+    }
+    if (b[4] === 0x66 && b[5] === 0x74 && b[6] === 0x79 && b[7] === 0x70) {
+      const brand = String.fromCharCode(b[8], b[9], b[10], b[11]);
+      if (brand === "avif" || brand === "avis" || brand === "mif1") {
+        return { format: "avif", mime: "image/avif", ext: "avif" };
+      }
+    }
+    return null;
+  }
+
+  function readImageDimensions(buffer) {
+    const info = identifyImageFormat(buffer);
+    if (!info) return null;
+    const b = buffer instanceof Uint8Array
+      ? buffer
+      : new Uint8Array(buffer instanceof ArrayBuffer ? buffer : buffer.buffer, buffer.byteOffset || 0, buffer.byteLength || 0);
+    const v = new DataView(b.buffer, b.byteOffset, b.byteLength);
+
+    if (info.format === "png" && b.byteLength >= 24) {
+      return { ...info, width: v.getUint32(16, false), height: v.getUint32(20, false) };
+    }
+    if (info.format === "gif" && b.byteLength >= 10) {
+      return { ...info, width: v.getUint16(6, true), height: v.getUint16(8, true) };
+    }
+    if (info.format === "jpeg") {
+      let off = 2;
+      while (off + 4 <= b.byteLength) {
+        if (b[off] !== 0xff) break;
+        while (off < b.byteLength && b[off] === 0xff) off++;
+        if (off >= b.byteLength) break;
+        const marker = b[off++];
+        if (marker === 0xd9 || marker === 0xda) break;
+        if (off + 2 > b.byteLength) break;
+        const segLen = v.getUint16(off, false);
+        if (segLen < 2 || off + segLen > b.byteLength) break;
+        const isSof = (marker >= 0xc0 && marker <= 0xc3) || (marker >= 0xc5 && marker <= 0xc7) ||
+          (marker >= 0xc9 && marker <= 0xcb) || (marker >= 0xcd && marker <= 0xcf);
+        if (isSof && segLen >= 7) {
+          return { ...info, height: v.getUint16(off + 3, false), width: v.getUint16(off + 5, false) };
+        }
+        off += segLen;
+      }
+      return { ...info, width: 0, height: 0 };
+    }
+    if (info.format === "webp" && b.byteLength >= 30) {
+      const chunk = String.fromCharCode(b[12], b[13], b[14], b[15]);
+      if (chunk === "VP8X") {
+        const w = 1 + (b[24] | (b[25] << 8) | (b[26] << 16));
+        const h = 1 + (b[27] | (b[28] << 8) | (b[29] << 16));
+        return { ...info, width: w, height: h };
+      }
+      if (chunk === "VP8 " && b.byteLength >= 30) {
+        return { ...info, width: v.getUint16(26, true) & 0x3fff, height: v.getUint16(28, true) & 0x3fff };
+      }
+      if (chunk === "VP8L" && b.byteLength >= 25) {
+        const bits = v.getUint32(21, true);
+        return { ...info, width: (bits & 0x3fff) + 1, height: ((bits >> 14) & 0x3fff) + 1 };
+      }
+    }
+    return { ...info, width: 0, height: 0 };
+  }
+
   globalThis.__LGH_UTILS__ = {
     SYNTHETIC_ORIGIN,
     MAX_BODY_BYTES,
@@ -663,5 +1003,15 @@
     stripImageWrapper,
     isAllowedHeader,
     filterAllowedHeaders,
+    parseContentRange,
+    evaluateRangeResponse,
+    detectManifestDrm,
+    detectMp4Drm,
+    normalizeLanguageTag,
+    matchLanguageTag,
+    isSdhSubtitleTrack,
+    rankSubtitleTracks,
+    identifyImageFormat,
+    readImageDimensions,
   };
 })();

@@ -1,6 +1,6 @@
 # Mega Grab — System Map Entry
 
-Walkable edit graph for Mega Grab (`mega-grab`): 23 object cards across 5 clusters, 5 cross-world process cards, and a change-impact index. Repo entry: [../AGENTS.md](../AGENTS.md).
+Walkable edit graph for Mega Grab (`mega-grab`): 42 object cards across 6 clusters, 6 cross-world process cards, and a change-impact index. Repo entry: [../AGENTS.md](../AGENTS.md).
 
 ## Where things live
 
@@ -8,8 +8,8 @@ Walkable edit graph for Mega Grab (`mega-grab`): 23 object cards across 5 cluste
 |---|---|
 | [CONTEXT.md](CONTEXT.md) | How to walk this map, universe definitions, 3-tier read rule, diff-scoped audit |
 | [_meta/schema.md](_meta/schema.md) | Closed node types (`object`, `process`), frontmatter contract, cluster rules |
-| [objects/CONTEXT.md](objects/CONTEXT.md) | Nouns: 5 clusters (`capture-download`, `extension-core`, `ui-surfaces`, `telegram`, `build-release`) |
-| [processes/CONTEXT.md](processes/CONTEXT.md) | Verbs: 5 cross-world runtime & release flows |
+| [objects/CONTEXT.md](objects/CONTEXT.md) | Nouns: 6 clusters (`capture-download`, `extension-core`, `ui-surfaces`, `telegram`, `build-release`, `bridge`) |
+| [processes/CONTEXT.md](processes/CONTEXT.md) | Verbs: 6 cross-world runtime & release flows |
 | [effects/CONTEXT.md](effects/CONTEXT.md) | Change-impact index ("if changing X, open these cards") + external consumers |
 | `_templates/` | Blank starters (`object.md`, `process.md`) — copy, never write from scratch |
 | `_tools/` | Verification & query scripts (`map_check.py`, `impact.py`, `links.py`, `index.py`, `budget.py`, `viz.py`) |
@@ -24,6 +24,7 @@ Walkable edit graph for Mega Grab (`mega-grab`): 23 object cards across 5 cluste
 | Telegram Downloader | `tel-downloader:*` / `tmd:*` symbols in `src/telegram/*` (WebK `/k/` + WebA `/a/`) |
 | YouTube Downloader | Bundled Addoncrop guest (`vendor/youtube-downloader/`) seeded via CrossPilot (`vendor/crosspilot/`, Chrome) or native MV2 scripts (Firefox) |
 | Sort into `mega-grab/` folders | `lgh_settings.organizeFolders` + `downloads.onDeterminingFilename` in `src/background.js` |
+| Local Bridge (`Send to RE`) | `com.megagrab.bridge` Native Messaging host (`bridge/host.mjs` + `src/bridge-client.js` + `src/shared/bridge-protocol.js`) |
 
 ## Route by task
 

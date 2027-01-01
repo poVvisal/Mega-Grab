@@ -337,6 +337,17 @@
   const SAVE_CHUNK_BYTES = 2 * 1024 * 1024;
   const pendingTelegramBlobSaves = new Map();
 
+  // Encode binary chunks to base64 in MAIN world so window.postMessage carries
+  // a plain primitive string across Firefox's MAIN->ISOLATED Xray boundary.
+  const bytesToBase64 = (bytes) => {
+    const CHUNK = 0x8000;
+    const parts = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+    }
+    return btoa(parts.join(""));
+  };
+
   window.addEventListener("message", (event) => {
     if (event.source !== window) return;
     const data = event.data;
@@ -370,8 +381,13 @@
       }
       resolveDone(
         result && typeof result === "object"
-          ? { ok: Boolean(result.ok), path: result.path || "", downloadId: typeof result.downloadId === "number" ? result.downloadId : null }
-          : { ok: Boolean(result), path: "", downloadId: null }
+          ? {
+              ok: Boolean(result.ok),
+              path: result.path || "",
+              downloadId: typeof result.downloadId === "number" ? result.downloadId : null,
+              error: result.error || "",
+            }
+          : { ok: Boolean(result), path: "", downloadId: null, error: "" }
       );
     };
 
@@ -388,6 +404,7 @@
     });
 
     try {
+      const totalSize = blob?.size || 0;
       window.postMessage(
         {
           __tmdChannel: CH_TMD_TO_ISO,
@@ -397,6 +414,7 @@
             fileName,
             folder,
             mime: blob?.type || "application/octet-stream",
+            expectedSize: totalSize,
           },
         },
         "*"
@@ -405,12 +423,13 @@
       const readyTimer = setTimeout(() => resolveReady(false), 3000);
       const isReady = await readyPromise;
       clearTimeout(readyTimer);
-      if (!isReady || doneResolved) return false;
+      if (!isReady || doneResolved) return { ok: false, path: "", downloadId: null };
 
-      const totalSize = blob?.size || 0;
       for (let offset = 0, seq = 0; offset < totalSize; offset += SAVE_CHUNK_BYTES, seq++) {
-        if (doneResolved) return false;
+        if (doneResolved) return { ok: false, path: "", downloadId: null, error: "Aborted" };
         const buf = await blob.slice(offset, Math.min(totalSize, offset + SAVE_CHUNK_BYTES)).arrayBuffer();
+        const byteLength = buf.byteLength;
+        const b64 = byteLength ? bytesToBase64(new Uint8Array(buf)) : "";
         const ackPromise = new Promise((r) => { ackResolver = r; });
         const ackTimer = setTimeout(() => {
           if (ackResolver) {
@@ -423,18 +442,17 @@
           {
             __tmdChannel: CH_TMD_TO_ISO,
             type: "save-blob-chunk",
-            detail: { saveId, seq, buffer: buf },
+            detail: { saveId, seq, b64, byteLength },
           },
-          "*",
-          [buf]
+          "*"
         );
         const acked = await ackPromise;
         clearTimeout(ackTimer);
-        if (!acked || doneResolved) return false;
+        if (!acked || doneResolved) return { ok: false, path: "", downloadId: null, error: "Chunk ack timed out" };
       }
 
       window.postMessage(
-        { __tmdChannel: CH_TMD_TO_ISO, type: "save-blob-end", detail: { saveId } },
+        { __tmdChannel: CH_TMD_TO_ISO, type: "save-blob-end", detail: { saveId, expectedSize: totalSize } },
         "*"
       );
       const doneTimer = setTimeout(() => finishDone(false), 15000);
@@ -474,6 +492,9 @@
         let downloadId = typeof silentRes?.downloadId === "number" ? silentRes.downloadId : null;
 
         if (!silentRes?.ok) {
+          if (autoSaveEnabled && silentRes?.error) {
+            console.warn("[Mega Grab] Silent save fallback:", silentRes.error);
+          }
           const url = URL.createObjectURL(blob);
           await registerTelegramDownloadRoute(url, fileName, resolvedFolder);
           const anchor = document.createElement("a");

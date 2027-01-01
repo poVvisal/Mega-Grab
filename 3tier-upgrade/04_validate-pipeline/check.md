@@ -1,0 +1,1 @@
+pass: Stage 04 verified (node --test tests/*.test.mjs: 51/51 passed; npm run check: 36 JS files, 77 md files, 44 symbols, ICM map_check + links ok, 0 warnings; npm run build: dist/chrome + dist/firefox ok; budget.py < 1,000 tokens).

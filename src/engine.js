@@ -55,6 +55,8 @@
     prefetchEnabled: true,
     remuxMp4: true,
     autoSave: true,
+    embedMetadata: true,
+    stripSdh: false,
   };
 
   let vidSettings;
@@ -90,6 +92,16 @@
   const UTILS = win.__LGH_UTILS__ || null;
   const EMBEDS = win.__LGH_EMBEDS__ || null;
   const COURSES = win.__LGH_COURSES__ || null;
+  const META = win.__LGH_META__ || null;
+  const SOCIAL_FB = win.__LGH_SOCIAL_FB__ || null;
+  const SOCIAL = win.__LGH_SOCIAL__ || null;
+  const DASH = win.__LGH_DASH__ || null;
+  const MP4_MERGE = win.__LGH_MP4_MERGE__ || null;
+  const TRACKS = win.__LGH_TRACKS__ || null;
+  const SUBS = win.__LGH_SUBS__ || null;
+  const LEDGER = win.__LGH_LEDGER__ || null;
+  const TEMPLATES = win.__LGH_TEMPLATES__ || null;
+  const engineBus = LEDGER?.createEventBus ? LEDGER.createEventBus() : null;
   const compiledCaptureRules = UTILS ? UTILS.compileRegexRules(UTILS.DEFAULT_CAPTURE_RULES) : [];
 
   // Multi-stream & multi-quality registry for downloader UI / popup
@@ -265,6 +277,10 @@
   function handleCapturedManifestText(text, sourceUrl) {
     if (!frameAllowed || !UTILS || typeof text !== "string" || !text) return;
     const format = UTILS.classifyManifest(text);
+    if (format === "dash" && DASH) {
+      loadDashManifest(UTILS.toHttpUrl(sourceUrl) || window.location.href, text);
+      return;
+    }
     if (format !== "hls") return;
     if (UTILS.isSubtitleOnlyPlaylist(text)) return;
 
@@ -307,6 +323,20 @@
 
   function scanJsonValueForMedia(rootValue) {
     if (!frameAllowed || !UTILS) return;
+    if (rootValue && typeof rootValue === "object") {
+      if (SOCIAL_FB && SOCIAL_FB.isFacebookHost(window.location.hostname)) {
+        try {
+          const fbItems = SOCIAL_FB.extractFromPayload(rootValue, "graphql", { pageUrl: window.location.href });
+          if (fbItems.length) registerFacebookCandidates(fbItems);
+        } catch {}
+      }
+      if (SOCIAL && SOCIAL.detectPlatform(window.location.hostname)) {
+        try {
+          const socialItems = SOCIAL.extractFromJson(window.location.hostname, rootValue, window.location.href);
+          if (socialItems.length) registerSocialCandidates(socialItems);
+        } catch {}
+      }
+    }
     const budget = { nodes: 4000 };
     const walk = (value, depth) => {
       if (budget.nodes <= 0) return;
@@ -679,6 +709,36 @@
             firstBuf = out;
           } else {
             firstBuf = new Uint8Array(await res.arrayBuffer());
+          }
+
+          // Authoritative Range-verdict check for ranged requests
+          if (hasCustomRange && UTILS?.evaluateRangeResponse) {
+            const rangeVal = Object.entries(headers || {}).find(([k]) => k.toLowerCase() === "range")?.[1] || "";
+            const rm = /bytes=(\d+)-(\d*)/i.exec(String(rangeVal));
+            const expectedStart = rm ? parseInt(rm[1], 10) : 0;
+            const expectedEnd = rm && rm[2] ? parseInt(rm[2], 10) : null;
+            const clHeader = res.headers.get("Content-Length");
+            const cl = clHeader !== null ? parseInt(clHeader, 10) : null;
+            const verdict = UTILS.evaluateRangeResponse({
+              mode: "part",
+              status: res.status,
+              contentRange: res.headers.get("Content-Range"),
+              contentLength: Number.isFinite(cl) ? cl : null,
+              expectedStart,
+              expectedEnd,
+            });
+            if (verdict.verdict === "RESTART") {
+              // Server ignored Range header and sent full body; slice requested range safely if in bounds
+              if (expectedEnd !== null && firstBuf.byteLength > expectedEnd) {
+                const sliced = firstBuf.slice(expectedStart, expectedEnd + 1);
+                if (onProgress) onProgress(sliced.byteLength, sliced.byteLength);
+                return sliced.buffer;
+              }
+              throw new Error(`Range RESTART: ${verdict.reason}`);
+            }
+            if (verdict.verdict === "REJECT") {
+              throw new Error(`Range REJECT: ${verdict.reason}`);
+            }
           }
 
           // If a direct download returned 206 Partial Content without a Range request,
@@ -1107,6 +1167,10 @@
       const ext = /\.srt(?:[?#]|$)/i.test(s.url) ? "srt" : (s.ext || "vtt");
       out.push({ url: s.url, label, lang, ext });
     }
+    if (UTILS?.rankSubtitleTracks && out.length > 1) {
+      const pref = (typeof navigator !== "undefined" && navigator.language) ? navigator.language : "en";
+      return UTILS.rankSubtitleTracks(out, pref, { preferSdh: false });
+    }
     return out;
   }
 
@@ -1163,12 +1227,51 @@
   }
 
   function buildPublicStreamSummary(stream) {
+    if (stream.kind === "dash") {
+      const variants = (stream.variants || []).map((v) => ({
+        id: v.id,
+        label: v.label || (v.height ? `${v.height}p` : "DASH"),
+        bandwidth: v.bandwidth || 0,
+        width: v.width || 0,
+        height: v.height || 0,
+        codecs: v.codecs || "",
+      }));
+      const resolvedTitle = cleanMediaTitleCandidate(stream.customTitle || "") || detectFrameMediaTitle();
+      return {
+        streamId: stream.streamId,
+        kind: "dash",
+        mediaCategory: "video",
+        format: "DASH",
+        ext: "mp4",
+        label: resolvedTitle || "DASH Video",
+        mediaTitle: resolvedTitle || "",
+        directUrl: stream.manifestUrl || "",
+        segmentCount: stream.variants?.[0]?.segments?.length || 0,
+        durationSec: stream.durationSec || 0,
+        durationText: stream.durationSec ? formatDuration(stream.durationSec) : "",
+        estimatedBytes: 0,
+        isLive: Boolean(stream.isLive),
+        hasAes128: false,
+        hasUnsupportedDrm: Boolean(stream.hasUnsupportedDrm),
+        drmReason: stream.drmReason || "",
+        hasSeparateAudio: Boolean(stream.audioTracks?.length),
+        subtitles: mergeSubtitleList(stream.subtitles || [], pageSubtitles),
+        variants,
+        defaultVariantId: variants[0]?.id || null,
+        frameUrl: window.location.href,
+        pageTitle: stream.customTitle || document.title || "",
+      };
+    }
+
     if (stream.kind === "attachment") {
+      const cat = stream.mediaCategory || "file";
       return {
         streamId: stream.streamId,
         kind: "attachment",
-        mediaCategory: "file",
-        format: (stream.ext || "FILE").toUpperCase(),
+        mediaCategory: cat,
+        isSocial: Boolean(stream.isSocial),
+        isActivePost: Boolean(stream.isActivePost),
+        format: (stream.ext || (cat === "image" ? "IMG" : "FILE")).toUpperCase(),
         ext: stream.ext || "pdf",
         label: stream.customTitle || `${(stream.ext || "FILE").toUpperCase()} File`,
         mediaTitle: stream.customTitle || "",
@@ -1200,7 +1303,9 @@
       return {
         streamId: stream.streamId,
         kind: "direct",
-        mediaCategory: isAudioOnly ? "audio" : "video",
+        mediaCategory: isAudioOnly ? "audio" : (stream.mediaCategory === "image" ? "image" : "video"),
+        isSocial: Boolean(stream.isSocial),
+        isActivePost: Boolean(stream.isActivePost),
         format: stream.ext.toUpperCase(),
         ext: stream.ext,
         label: resolvedTitle || baseLabel,
@@ -1211,7 +1316,9 @@
         durationText: stream.durationText || formatDurationShort(stream.durationSec || 0),
         estimatedBytes: stream.estimatedBytes || 0,
         hasAes128: false,
-        hasUnsupportedDrm: false,
+        hasUnsupportedDrm: Boolean(stream.hasUnsupportedDrm),
+        drmSystems: stream.drmSystems || [],
+        drmReason: stream.drmReason || "",
         hasSeparateAudio: hasAudio,
         subtitles: isAudioOnly ? [] : mergeSubtitleList(stream.subtitles, pageSubtitles),
         variants: [],
@@ -2992,42 +3099,74 @@
     return true;
   }
 
-  function registerDirectVideoUrl(absUrl, video, estimatedBytes = 0) {
-    if (!frameAllowed) return;
+  function isMseByteRangeChunkUrl(url) {
+    return typeof url === "string" && /[?&](?:bytestart|byteend)=/i.test(url);
+  }
+
+  function registerDirectVideoUrl(absUrl, video, estimatedBytes = 0, extra = null) {
+    if (!frameAllowed) return null;
+    if (isMseByteRangeChunkUrl(absUrl)) return null;
     const filtered = filterAndNormalizeUrl(absUrl);
-    if (!filtered) return;
+    if (!filtered) return null;
     const targetUrl = filtered.url;
     const clean = getCleanUrl(targetUrl);
     if (cleanUrlToStreamId.has(clean)) {
       const existing = streamsById.get(cleanUrlToStreamId.get(clean));
+      let changed = false;
       if (existing && !existing.estimatedBytes && estimatedBytes > 0) {
         existing.estimatedBytes = estimatedBytes;
-        broadcastStream(existing);
+        changed = true;
       }
-      return;
+      if (existing && extra?.isActivePost && !existing.isActivePost) {
+        existing.isActivePost = true;
+        changed = true;
+      }
+      if (existing && extra?.isSocial && !existing.isSocial) {
+        existing.isSocial = true;
+        changed = true;
+      }
+      if (changed) broadcastStream(existing);
+      return existing || null;
     }
 
-    const m = targetUrl.match(/\.(mp4|webm|m4v|mov)(?:[?#]|$)/i);
-    const ext = m ? m[1].toLowerCase() : "mp4";
+    const m = targetUrl.match(/\.(mp4|webm|m4v|mov|mp3|m4a)(?:[?#]|$)/i);
+    const ext = extra?.ext || (m ? m[1].toLowerCase() : "mp4");
     const streamId = `dir_${hashString(clean)}`;
     cleanUrlToStreamId.set(clean, streamId);
 
     const stream = {
       streamId,
       kind: "direct",
+      mediaCategory: extra?.mediaCategory || (/^(?:mp3|m4a)$/i.test(ext) ? "audio" : "video"),
+      isSocial: Boolean(extra?.isSocial),
+      isActivePost: Boolean(extra?.isActivePost),
       ext,
       directUrl: targetUrl,
       audioUrl: null,
       audioExt: null,
       hasSeparateAudio: false,
-      customTitle: mediaTitleByCleanUrl.get(clean) || "",
+      customTitle: extra?.title || mediaTitleByCleanUrl.get(clean) || "",
       estimatedBytes: estimatedBytes || 0,
       durationSec: video && Number.isFinite(video.duration) ? Math.round(video.duration) : 0,
       durationText: video && Number.isFinite(video.duration) ? formatDurationShort(video.duration) : "",
     };
 
     streamsById.set(streamId, stream);
+    initVolumeControl();
     broadcastStream(stream);
+    return stream;
+  }
+
+  function registerDirectMediaUrl(url, mime = "video/mp4", title = "", extra = null) {
+    const isAudio = /^audio\//i.test(mime || "");
+    const ext = isAudio ? (/mp4|m4a/i.test(mime) ? "m4a" : "mp3") : "mp4";
+    return registerDirectVideoUrl(url, null, 0, {
+      mediaCategory: isAudio ? "audio" : "video",
+      ext,
+      title,
+      isSocial: true,
+      ...(extra || {}),
+    });
   }
 
   function checkDirectVideoSource(video) {
@@ -3087,6 +3226,120 @@
     },
     true
   );
+
+  function loadDashManifest(manifestUrl, mpdText) {
+    if (!frameAllowed || !DASH || typeof mpdText !== "string") return;
+    const parsed = DASH.parseMpd(mpdText, manifestUrl);
+    if (!parsed || (!parsed.videoTracks.length && !parsed.audioTracks.length)) return;
+    const clean = getCleanUrl(manifestUrl || `dash:${UTILS?.hashText(mpdText) || Date.now()}`);
+    if (cleanUrlToStreamId.has(clean)) return;
+    const streamId = `dash_${hashString(clean)}`;
+    cleanUrlToStreamId.set(clean, streamId);
+
+    const subs = (parsed.subtitleTracks || []).map((st) => ({
+      url: st.mediaUrl || st.segments?.[0]?.url || "",
+      label: st.label || st.lang || "Subtitles",
+      lang: st.lang || "",
+      ext: /vtt/i.test(st.mimeType || "") ? "vtt" : "ttml",
+    })).filter((s) => s.url);
+
+    const stream = {
+      streamId,
+      kind: "dash",
+      manifestUrl,
+      durationSec: parsed.duration || 0,
+      isLive: Boolean(parsed.isLive),
+      hasUnsupportedDrm: Boolean(parsed.drm?.hasUnsupportedDrm),
+      drmReason: parsed.drm?.reason || "",
+      variants: parsed.videoTracks,
+      audioTracks: parsed.audioTracks,
+      subtitles: subs,
+      customTitle: detectFrameMediaTitle() || "",
+    };
+    streamsById.set(streamId, stream);
+    initVolumeControl();
+    broadcastStream(stream);
+  }
+
+  function registerImageUrl(url, title = "", meta = null) {
+    if (!frameAllowed || !url || !/^https?:\/\//i.test(url)) return;
+    const clean = getCleanUrl(url);
+    if (cleanUrlToStreamId.has(clean)) return;
+    const streamId = `img_${hashString(clean)}`;
+    cleanUrlToStreamId.set(clean, streamId);
+    const ext = /\.png(?:$|\?)/i.test(url)
+      ? "png"
+      : /\.webp(?:$|\?)/i.test(url)
+        ? "webp"
+        : /\.gif(?:$|\?)/i.test(url)
+          ? "gif"
+          : "jpg";
+    const stream = {
+      streamId,
+      kind: "attachment",
+      mediaCategory: "image",
+      isSocial: true,
+      isActivePost: Boolean(meta?.isActivePost),
+      ext,
+      directUrl: url,
+      customTitle: title || `Image.${ext}`,
+      imageMeta: meta || null,
+      estimatedBytes: 0,
+    };
+    streamsById.set(streamId, stream);
+    initVolumeControl();
+    broadcastStream(stream);
+  }
+
+  function registerFacebookCandidates(cands) {
+    if (!Array.isArray(cands)) return;
+    for (const cand of cands.slice(0, 24)) {
+      if (cand.kind === "video" && cand.url) {
+        registerDirectMediaUrl(cand.url, cand.mime || "video/mp4", cand.title || "Facebook Video", {
+          isActivePost: Boolean(cand.isActivePost),
+        });
+      } else if (cand.kind === "image" && cand.url) {
+        registerImageUrl(cand.url, cand.title || "Facebook Photo", {
+          sourceUrl: cand.url,
+          author: cand.author || "",
+          caption: cand.title || "",
+          isActivePost: Boolean(cand.isActivePost),
+        });
+      } else if (cand.kind === "dash" && cand.dashManifestText) {
+        handleCapturedManifestText(cand.dashManifestText, cand.url || window.location.href);
+      }
+    }
+  }
+
+  function registerSocialCandidates(items) {
+    if (!Array.isArray(items)) return;
+    for (const item of items.slice(0, 32)) {
+      if (item.kind === "dash" && item.dashManifestText) {
+        handleCapturedManifestText(item.dashManifestText, item.url || window.location.href);
+        continue;
+      }
+      if (!item?.url) continue;
+      if (item.kind === "hls" || item.kind === "dash") {
+        maybeTriggerPlaylist(item.url);
+      } else if (item.kind === "image") {
+        registerImageUrl(item.url, item.title || `${item.platform || "Social"} Photo`, {
+          sourceUrl: item.url,
+          author: item.author || "",
+          caption: item.title || "",
+        });
+      } else if (item.kind === "video") {
+        const st = registerDirectMediaUrl(item.url, item.mime || "video/mp4", item.title || "");
+        if (st && Array.isArray(item.audioCandidates) && item.audioCandidates.length && !st.audioUrl) {
+          st.audioCandidates = item.audioCandidates;
+          st.audioUrl = item.audioCandidates[0];
+          st.hasSeparateAudio = true;
+          broadcastStream(st);
+        }
+      } else if (item.kind === "audio") {
+        registerDirectMediaUrl(item.url, item.mime || "audio/mpeg", item.title || "");
+      }
+    }
+  }
 
   function registerAttachmentUrl(url, title, ext) {
     if (!frameAllowed || !url) return;
@@ -3279,6 +3532,45 @@
     } catch {}
   }
 
+  let lastSocialScanHref = "";
+  let socialSpaWatcherStarted = false;
+  function runSocialAndFacebookScan(force = false) {
+    if (!frameAllowed || inIframe) return;
+    const href = window.location.href;
+    if (!force && href === lastSocialScanHref) return;
+    lastSocialScanHref = href;
+
+    if (SOCIAL_FB && SOCIAL_FB.isFacebookHost(window.location.hostname)) {
+      try {
+        registerFacebookCandidates(SOCIAL_FB.minePageStatePayloads(document, win));
+      } catch {}
+    }
+    if (SOCIAL && SOCIAL.detectPlatform(window.location.hostname)) {
+      try {
+        registerSocialCandidates(SOCIAL.mineSocialPage(document, win));
+      } catch {}
+    }
+  }
+
+  function startSocialSpaWatcher() {
+    if (socialSpaWatcherStarted || inIframe) return;
+    const isSocialHost =
+      (SOCIAL_FB && SOCIAL_FB.isFacebookHost(window.location.hostname)) ||
+      (SOCIAL && Boolean(SOCIAL.detectPlatform(window.location.hostname)));
+    if (!isSocialHost) return;
+    socialSpaWatcherStarted = true;
+
+    const triggerRescan = () => {
+      setTimeout(() => runSocialAndFacebookScan(false), 600);
+    };
+    window.addEventListener("popstate", triggerRescan);
+    setInterval(() => {
+      if (window.location.href !== lastSocialScanHref) {
+        runSocialAndFacebookScan(false);
+      }
+    }, 1500);
+  }
+
   function scanVideoTrackElements() {
     if (!frameAllowed) return;
     try {
@@ -3296,12 +3588,44 @@
     } catch {}
   }
 
+  let passiveObserverStarted = false;
+  const passiveSeenUrls = new Set();
+  function startPassivePerformanceObserver() {
+    if (passiveObserverStarted || typeof PerformanceObserver !== "function") return;
+    passiveObserverStarted = true;
+    const inspectEntry = (entry) => {
+      if (!frameAllowed || !entry?.name) return;
+      const url = entry.name;
+      if (passiveSeenUrls.size > 1500) passiveSeenUrls.clear();
+      if (passiveSeenUrls.has(url)) return;
+      if (/\.(?:m3u8|mpd)(?:[?#]|$)/i.test(url)) {
+        passiveSeenUrls.add(url);
+        maybeTriggerPlaylist(url);
+      } else if (/\.(?:vtt|srt|ttml|dfxp)(?:[?#]|$)/i.test(url)) {
+        passiveSeenUrls.add(url);
+        registerSubtitleTrack(url);
+      }
+    };
+    try {
+      const po = new PerformanceObserver((list) => {
+        for (const entry of list.getEntries()) inspectEntry(entry);
+      });
+      po.observe({ type: "resource", buffered: true });
+    } catch {}
+  }
+
   function scanExistingVideos() {
     if (!frameAllowed) return;
+    startPassivePerformanceObserver();
     document.querySelectorAll("video").forEach(attachVideoListeners);
     scanVideoTrackElements();
     scheduleEmbedScan();
-    if (!inIframe) setTimeout(runCourseAdapterScan, 900);
+    if (!inIframe) {
+      setTimeout(runCourseAdapterScan, 900);
+      setTimeout(() => runSocialAndFacebookScan(true), 400);
+      setTimeout(() => runSocialAndFacebookScan(true), 2200);
+      startSocialSpaWatcher();
+    }
   }
 
   if (document.readyState === "loading") {
@@ -3393,6 +3717,148 @@
     });
   }
 
+  /**
+   * Opens a streaming disk sink over the extension's offscreen direct-fs Port.
+   * Streams chunks as they arrive with Transferable ArrayBuffers + backpressure acks
+   * so multi-GB downloads stay flat-RAM. Falls back to bounded Blob when unavailable.
+   */
+  async function createStreamingSink(fileName, folder = "", mime = "application/octet-stream") {
+    const resolvedFolder = inferEngineFolder(folder, fileName, mime);
+    if (runtimeSettings.autoSave === false) {
+      const parts = [];
+      return {
+        mode: "blob-fallback",
+        async write(chunk) {
+          parts.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+        },
+        async close() {
+          const blob = new Blob(parts, { type: mime });
+          parts.length = 0;
+          await saveMediaBlob(blob, fileName, resolvedFolder);
+          return true;
+        },
+        abort() {
+          parts.length = 0;
+        },
+      };
+    }
+    const saveId = `sink_${Date.now()}_${++blobSaveSeq}`;
+    let resolveReady;
+    let resolveDone;
+    let ackResolver = null;
+    let doneResolved = false;
+    let seq = 0;
+
+    const readyPromise = new Promise((r) => { resolveReady = r; });
+    const donePromise = new Promise((r) => { resolveDone = r; });
+
+    const finishDone = (ok) => {
+      if (doneResolved) return;
+      doneResolved = true;
+      if (ackResolver) {
+        const fn = ackResolver;
+        ackResolver = null;
+        fn(false);
+      }
+      resolveDone(Boolean(ok));
+    };
+
+    pendingBlobSaves.set(saveId, {
+      onReady: (ok) => resolveReady(Boolean(ok)),
+      onAck: () => {
+        if (ackResolver) {
+          const fn = ackResolver;
+          ackResolver = null;
+          fn(true);
+        }
+      },
+      onDone: (ok) => finishDone(ok),
+    });
+
+    postToBridge("save-blob-start", { saveId, fileName, folder: resolvedFolder, mime });
+    const readyTimer = setTimeout(() => resolveReady(false), 3000);
+    const isReady = await readyPromise;
+    clearTimeout(readyTimer);
+
+    if (!isReady || doneResolved) {
+      pendingBlobSaves.delete(saveId);
+      // Bounded Blob fallback (Firefox / no offscreen port)
+      const parts = [];
+      return {
+        mode: "blob-fallback",
+        async write(chunk) {
+          parts.push(chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk));
+        },
+        async close() {
+          const blob = new Blob(parts, { type: mime });
+          parts.length = 0;
+          await saveMediaBlob(blob, fileName, resolvedFolder);
+          return true;
+        },
+        abort() {
+          parts.length = 0;
+        },
+      };
+    }
+
+    // Encode binary chunks to base64 in MAIN world so window.postMessage carries
+    // a plain primitive string across Firefox's MAIN->ISOLATED Xray boundary.
+    const bytesToBase64 = (bytes) => {
+      const CHUNK = 0x8000;
+      const parts = [];
+      for (let i = 0; i < bytes.length; i += CHUNK) {
+        parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+      }
+      return btoa(parts.join(""));
+    };
+
+    let totalWritten = 0;
+    return {
+      mode: "streaming-port",
+      async write(chunk) {
+        if (doneResolved) throw new Error("Streaming sink closed");
+        const u8 = chunk instanceof Uint8Array ? chunk : new Uint8Array(chunk);
+        for (let offset = 0; offset < u8.byteLength; offset += SAVE_CHUNK_BYTES) {
+          const slice = u8.subarray(offset, Math.min(u8.byteLength, offset + SAVE_CHUNK_BYTES));
+          const byteLength = slice.byteLength;
+          const b64 = byteLength ? bytesToBase64(slice) : "";
+          totalWritten += byteLength;
+          const ackPromise = new Promise((r) => { ackResolver = r; });
+          const ackTimer = setTimeout(() => {
+            if (ackResolver) {
+              const fn = ackResolver;
+              ackResolver = null;
+              fn(false);
+            }
+          }, 15000);
+          window.postMessage(
+            {
+              __lghChannel: CH_TO_ISOLATED,
+              type: "save-blob-chunk",
+              detail: { saveId, seq: seq++, b64, byteLength },
+            },
+            "*"
+          );
+          const acked = await ackPromise;
+          clearTimeout(ackTimer);
+          if (!acked || doneResolved) throw new Error("Streaming sink write failed");
+        }
+      },
+      async close() {
+        postToBridge("save-blob-end", { saveId, expectedSize: totalWritten });
+        const doneTimer = setTimeout(() => finishDone(false), 30000);
+        const ok = await donePromise;
+        clearTimeout(doneTimer);
+        pendingBlobSaves.delete(saveId);
+        return Boolean(ok);
+      },
+      abort() {
+        finishDone(false);
+        pendingBlobSaves.delete(saveId);
+      },
+    };
+  }
+
   async function saveBlobViaExtension(blob, fileName, folder) {
     const saveId = `esv_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
     let resolveReady;
@@ -3428,11 +3894,13 @@
     });
 
     try {
+      const totalSize = blob?.size || 0;
       postToBridge("save-blob-start", {
         saveId,
         fileName,
         folder,
         mime: blob?.type || "application/octet-stream",
+        expectedSize: totalSize,
       });
 
       const readyTimer = setTimeout(() => resolveReady(false), 3000);
@@ -3440,10 +3908,20 @@
       clearTimeout(readyTimer);
       if (!isReady || doneResolved) return false;
 
-      const totalSize = blob?.size || 0;
+      const bytesToBase64 = (bytes) => {
+        const CHUNK = 0x8000;
+        const parts = [];
+        for (let i = 0; i < bytes.length; i += CHUNK) {
+          parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
+        }
+        return btoa(parts.join(""));
+      };
+
       for (let offset = 0, seq = 0; offset < totalSize; offset += SAVE_CHUNK_BYTES, seq++) {
         if (doneResolved) return false;
         const buf = await blob.slice(offset, Math.min(totalSize, offset + SAVE_CHUNK_BYTES)).arrayBuffer();
+        const byteLength = buf.byteLength;
+        const b64 = byteLength ? bytesToBase64(new Uint8Array(buf)) : "";
         const ackPromise = new Promise((r) => { ackResolver = r; });
         const ackTimer = setTimeout(() => {
           if (ackResolver) {
@@ -3456,17 +3934,16 @@
           {
             __lghChannel: CH_TO_ISOLATED,
             type: "save-blob-chunk",
-            detail: { saveId, seq, buffer: buf },
+            detail: { saveId, seq, b64, byteLength },
           },
-          "*",
-          [buf]
+          "*"
         );
         const acked = await ackPromise;
         clearTimeout(ackTimer);
         if (!acked || doneResolved) return false;
       }
 
-      postToBridge("save-blob-end", { saveId });
+      postToBridge("save-blob-end", { saveId, expectedSize: totalSize });
       const doneTimer = setTimeout(() => finishDone(false), 15000);
       const ok = await donePromise;
       clearTimeout(doneTimer);
@@ -3521,10 +3998,31 @@
     })();
   }
 
-  function saveMediaBlob(blob, fileName, folder = "") {
+  function saveMediaBlob(blob, fileName, folder = "", meta = null) {
     return new Promise((resolve, reject) => {
-      saveBlobQueue.push({ blob, fileName, folder, resolve, reject });
-      if (saveBlobTimer === null) flushSaveBlobQueue();
+      (async () => {
+        let outBlob = blob;
+        try {
+          if (
+            runtimeSettings.embedMetadata !== false &&
+            META &&
+            blob instanceof Blob &&
+            (/^image\/(?:jpeg|jpg|png)/i.test(blob.type || "") || /\.(?:jpe?g|png)$/i.test(fileName || ""))
+          ) {
+            const raw = new Uint8Array(await blob.arrayBuffer());
+            const enriched = META.embedImageMetadata(raw, blob.type || "", {
+              pageUrl: window.location.href,
+              title: document.title || fileName,
+              ...(meta || {}),
+            });
+            if (enriched && enriched.byteLength >= raw.byteLength) {
+              outBlob = new Blob([enriched], { type: blob.type || "image/jpeg" });
+            }
+          }
+        } catch {}
+        saveBlobQueue.push({ blob: outBlob, fileName, folder, resolve, reject });
+        if (saveBlobTimer === null) flushSaveBlobQueue();
+      })();
     });
   }
 
@@ -3677,6 +4175,15 @@
         }
       }
 
+      // Convert TTML/DFXP XML subtitles to VTT/SRT automatically
+      if (SUBS?.isTtmlText && SUBS.isTtmlText(text)) {
+        const targetFmt = ext === "srt" ? "srt" : "vtt";
+        text = SUBS.convertTtml(text, targetFmt, { stripSdh: Boolean(runtimeSettings.stripSdh) });
+        ext = targetFmt;
+      } else if (runtimeSettings.stripSdh && SUBS?.stripSdhFromSubtitleFile) {
+        text = SUBS.stripSdhFromSubtitleFile(text);
+      }
+
       const safeExt = /\.srt(?:[?#]|$)/i.test(subtitleUrl) || ext === "srt" ? "srt" : "vtt";
       const safeLang = String(lang || "").replace(/[^a-z0-9_-]+/gi, "").slice(0, 12);
       const fileName = safeLang
@@ -3765,6 +4272,75 @@
       // ---------------------------------------------------------------------
       // A0. ATTACHMENT / SUBTITLE DOWNLOAD (.pdf / .zip / .vtt / .srt / etc.)
       // ---------------------------------------------------------------------
+      if (stream.kind === "hls" && stream.isLive && !cmd.forceVod) {
+        // LIVE HLS recording loop: poll playlist at targetDuration/2, append new segments, remux on stop
+        const variant = (stream.variants || []).find((v) => v.id === variantId) || stream.variants?.[0];
+        const playlistUrl = variant?.url || stream.masterUrl;
+        if (!playlistUrl) throw new Error("No live playlist URL");
+        const recBase = sanitizeBaseTitle(stream.customTitle || baseTitle);
+        taskState.fileName = `${recBase}_live.mp4`;
+        taskState.state = "downloading";
+        emitTask(true);
+
+        const recordedSegs = [];
+        const seenSegUrls = new Set();
+        const startedAt = Date.now();
+
+        while (!controller.signal.aborted) {
+          let plText = "";
+          try {
+            plText = await fetchTextSmart(playlistUrl);
+          } catch {}
+          if (plText && plText.includes("#EXTM3U")) {
+            const media = parseMediaPlaylistText(plText, playlistUrl);
+            for (const segUrl of media.segments || []) {
+              if (controller.signal.aborted) break;
+              const cleanSeg = getCleanUrl(segUrl);
+              if (seenSegUrls.has(cleanSeg)) continue;
+              seenSegUrls.add(cleanSeg);
+              try {
+                const segBuf = await fetchBufferSmart(segUrl, controller.signal, 2);
+                recordedSegs.push(segBuf);
+                taskState.received += segBuf.byteLength;
+                engineBus?.emit("LIVE_TICK", { taskId, bytes: taskState.received, elapsedMs: Date.now() - startedAt, segments: recordedSegs.length });
+                emitTask(false);
+              } catch {}
+            }
+            if (plText.includes("#EXT-X-ENDLIST")) break;
+            const pollMs = Math.max(1500, Math.round(((media.targetDuration || 4) * 1000) / 2));
+            await new Promise((r) => {
+              const t = setTimeout(r, pollMs);
+              controller.signal.addEventListener("abort", () => { clearTimeout(t); r(); }, { once: true });
+            });
+          } else {
+            await new Promise((r) => setTimeout(r, 2000));
+          }
+        }
+
+        if (recordedSegs.length > 0) {
+          taskState.state = "remuxing";
+          emitTask(true);
+          let outBlob = null;
+          const muxer = win.__LGH_MUXER__;
+          if (runtimeSettings.remuxMp4 !== false && muxer?.remuxTsToMp4) {
+            try {
+              const remuxed = muxer.remuxTsToMp4(recordedSegs);
+              if (remuxed?.ok) outBlob = new Blob(remuxed.parts, { type: "video/mp4" });
+            } catch {}
+          }
+          if (!outBlob) outBlob = new Blob(recordedSegs, { type: "video/mp2t" });
+          taskState.state = "saving";
+          taskState.received = outBlob.size;
+          taskState.total = outBlob.size;
+          emitTask(true);
+          await saveMediaBlob(outBlob, taskState.fileName, "video");
+        }
+        taskState.state = "completed";
+        taskState.finished = true;
+        emitTask(true);
+        return;
+      }
+
       if (stream.kind === "attachment") {
         const attName = sanitizeBaseTitle(stream.customTitle || baseTitle);
         const ext = stream.ext || "pdf";
@@ -3788,13 +4364,130 @@
           zip: "application/zip",
           vtt: "text/vtt",
           srt: "application/x-subrip",
+          jpg: "image/jpeg",
+          jpeg: "image/jpeg",
+          png: "image/png",
+          webp: "image/webp",
+          gif: "image/gif",
         };
+        const outFolder =
+          stream.mediaCategory === "image"
+            ? "images"
+            : stream.mediaCategory === "audio"
+              ? "audio"
+              : "docs";
         await saveMediaBlob(
           new Blob([buf], { type: mimeMap[ext] || "application/octet-stream" }),
           taskState.fileName,
-          stream.mediaCategory === "audio" ? "audio" : "docs"
+          outFolder,
+          stream.imageMeta || null
         );
 
+        taskState.state = "completed";
+        taskState.finished = true;
+        emitTask(true);
+        return;
+      }
+
+      // ---------------------------------------------------------------------
+      // A1. MPEG-DASH DOWNLOAD (MPD SegmentTemplate / Timeline / List / SegmentBase)
+      // ---------------------------------------------------------------------
+      if (stream.kind === "dash") {
+        const dashBaseTitle = stream.customTitle ? sanitizeBaseTitle(stream.customTitle) : baseTitle;
+        const audioOnly = Boolean(cmd.audioOnly);
+        const vTrack = audioOnly
+          ? null
+          : ((stream.variants || []).find((v) => v.id === variantId) || stream.variants?.[0] || null);
+        const aTrack = (includeAudio || audioOnly) ? (stream.audioTracks?.[0] || null) : null;
+        if (!vTrack && !aTrack) throw new Error("No downloadable tracks in DASH manifest");
+
+        taskState.fileName = audioOnly ? `${dashBaseTitle}.m4a` : `${dashBaseTitle}.mp4`;
+        taskState.state = "downloading";
+        emitTask(true);
+
+        async function fetchDashTrack(track) {
+          if (!track) return { initBuf: null, segments: [] };
+          let initBuf = null;
+          if (track.initUrl) {
+            const hdrs = track.initRange ? { Range: `bytes=${track.initRange.start}-${track.initRange.end}` } : {};
+            initBuf = await fetchBufferSmart(track.initUrl, controller.signal, 3, null, hdrs);
+          }
+
+          let segList = Array.isArray(track.segments) ? [...track.segments] : [];
+          // Expand SegmentBase via sidx box if indexRange is present
+          if (track.addressing === "SegmentBase" && track.indexRange && DASH?.parseSidxBox) {
+            const sidxBuf = await fetchBufferSmart(
+              track.mediaUrl || track.initUrl,
+              controller.signal,
+              3,
+              null,
+              { Range: `bytes=${track.indexRange.start}-${track.indexRange.end}` }
+            );
+            const sidxSegs = DASH.parseSidxBox(sidxBuf, track.indexRange.start);
+            if (sidxSegs.length) {
+              segList = sidxSegs.map((s) => ({
+                url: track.mediaUrl || track.initUrl,
+                range: s.range,
+                duration: s.duration,
+              }));
+            }
+          }
+
+          const bufs = new Array(segList.length);
+          let idx = 0;
+          const worker = async () => {
+            while (idx < segList.length) {
+              const cur = idx++;
+              const seg = segList[cur];
+              const hdrs = seg.range ? { Range: `bytes=${seg.range.start}-${seg.range.end}` } : {};
+              const data = await fetchBufferSmart(seg.url, controller.signal, 3, null, hdrs);
+              bufs[cur] = data;
+              taskState.received += data.byteLength;
+              emitTask(false);
+            }
+          };
+          await Promise.all(Array.from({ length: Math.min(4, Math.max(1, segList.length)) }, worker));
+          return { initBuf, segments: bufs.filter(Boolean) };
+        }
+
+        const [vRes, aRes] = await Promise.all([
+          fetchDashTrack(vTrack),
+          fetchDashTrack(aTrack),
+        ]);
+
+        const muxer = win.__LGH_MUXER__;
+        let outBlob = null;
+        if (vRes.initBuf && aRes.initBuf && muxer?.muxFmp4Tracks) {
+          taskState.state = "remuxing";
+          emitTask(true);
+          const merged = muxer.muxFmp4Tracks(vRes.initBuf, vRes.segments, aRes.initBuf, aRes.segments);
+          if (merged.ok) outBlob = new Blob(merged.parts, { type: "video/mp4" });
+        }
+        if (!outBlob && vRes.segments.length === 1 && aRes.segments.length === 1 && !vRes.initBuf && MP4_MERGE?.mergeMp4Buffers) {
+          try {
+            taskState.state = "remuxing";
+            emitTask(true);
+            const mergedBytes = MP4_MERGE.mergeMp4Buffers(vRes.segments[0], aRes.segments[0]);
+            outBlob = new Blob([mergedBytes], { type: "video/mp4" });
+          } catch {}
+        }
+        if (!outBlob) {
+          const parts = [];
+          if (vRes.initBuf) parts.push(vRes.initBuf);
+          parts.push(...vRes.segments);
+          if (!parts.length && aRes.initBuf) parts.push(aRes.initBuf);
+          if (!parts.length) parts.push(...aRes.segments);
+          outBlob = new Blob(parts, { type: "video/mp4" });
+        }
+
+        taskState.received = outBlob.size;
+        taskState.total = outBlob.size;
+        taskState.state = "saving";
+        emitTask(true);
+        await saveMediaBlob(outBlob, taskState.fileName, "video");
+        if (downloadSubtitle && subtitleUrl) {
+          await downloadAndSaveSubtitle(subtitleUrl, dashBaseTitle, subtitleLang, subtitleExt);
+        }
         taskState.state = "completed";
         taskState.finished = true;
         emitTask(true);
@@ -3821,27 +4514,44 @@
         }
 
         let audioBuf = null;
-        if (includeAudio && stream.audioUrl) {
-          try {
-            const fetchedAudio = await fetchBufferSmart(stream.audioUrl, controller.signal, 2, (loaded) => {
-              taskState.received = buf.byteLength + loaded;
-              emitTask(false);
-            });
-            if (!UTILS || !UTILS.looksLikeHtml(fetchedAudio)) {
-              audioBuf = fetchedAudio;
-            }
-          } catch (audioErr) {
-            warn("Failed to download paired audio track, saving video track:", audioErr);
+        if (includeAudio && (stream.audioUrl || stream.audioCandidates?.length)) {
+          const candidates = stream.audioCandidates?.length ? stream.audioCandidates : [stream.audioUrl];
+          for (const aUrl of candidates) {
+            if (!aUrl) continue;
+            try {
+              const fetchedAudio = await fetchBufferSmart(aUrl, controller.signal, 1, (loaded) => {
+                taskState.received = buf.byteLength + loaded;
+                emitTask(false);
+              });
+              if (fetchedAudio && fetchedAudio.byteLength > 256 && (!UTILS || !UTILS.looksLikeHtml(fetchedAudio))) {
+                audioBuf = fetchedAudio;
+                break;
+              }
+            } catch {}
+          }
+          if (!audioBuf) {
+            warn("Failed to download paired audio track, saving video track");
           }
         }
 
         const muxer = win.__LGH_MUXER__;
-        if (audioBuf && muxer?.muxFmp4Tracks) {
+        if (audioBuf && (muxer?.muxFmp4Tracks || MP4_MERGE?.mergeMp4Buffers)) {
           taskState.state = "remuxing";
           emitTask(true);
-          const merged = muxer.muxFmp4Tracks(buf, [], audioBuf, []);
-          if (merged.ok) {
-            const outBlob = new Blob(merged.parts, { type: "video/mp4" });
+          let outBlob = null;
+          if (muxer?.muxFmp4Tracks) {
+            try {
+              const merged = muxer.muxFmp4Tracks(buf, [], audioBuf, []);
+              if (merged.ok) outBlob = new Blob(merged.parts, { type: "video/mp4" });
+            } catch {}
+          }
+          if (!outBlob && MP4_MERGE?.mergeMp4Buffers) {
+            try {
+              const mergedBytes = MP4_MERGE.mergeMp4Buffers(buf, audioBuf);
+              outBlob = new Blob([mergedBytes], { type: "video/mp4" });
+            } catch {}
+          }
+          if (outBlob) {
             taskState.fileName = `${directBaseTitle}.mp4`;
             taskState.received = outBlob.size;
             taskState.total = outBlob.size;

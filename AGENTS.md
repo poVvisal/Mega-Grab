@@ -7,10 +7,12 @@ Universal Chrome/Edge (MV3) and Firefox 128+ (MV2) media downloader combining op
 | Location | Role | Read when |
 |---|---|---|
 | [CONTEXT.md](CONTEXT.md) | L1 architecture overview, recent changes, build & check commands | Orientation at session start |
-| [map/AGENTS.md](map/AGENTS.md) | System Map L0 catalog (23 object cards, 5 processes, name collisions) | Before editing any file in `src/`, `manifests/`, `scripts/`, or CI |
+| [map/AGENTS.md](map/AGENTS.md) | System Map L0 catalog (42 object cards, 6 processes, name collisions) | Before editing any file in `src/`, `bridge/`, `manifests/`, `scripts/`, or CI |
 | [map/effects/CONTEXT.md](map/effects/CONTEXT.md) | Change-impact index & external consumers | Before modifying shared contracts, manifests, or files |
+| [3tier-upgrade/CONTEXT.md](3tier-upgrade/CONTEXT.md) | Scoped 4-stage ICM delivery pipeline (`Extension → Bridge → N_m3u8DL-RE`) | Executing or auditing the 3-tier bridge upgrade |
 | [README.md](README.md) | User-facing overview, install, and build docs | Updating user docs or release notes |
 | `src/` | First-party extension runtime (HLS/MP4 `MAIN`/`ISOLATED`, shared UI, Telegram WebK/WebA, background, popup) | Open only the target card + source slice routed by [map/AGENTS.md](map/AGENTS.md) |
+| `bridge/` | Local Node.js 18+ Native Messaging Bridge & `N_m3u8DL-RE` process manager | Editing the local bridge host, installer, or CLI runner |
 | `vendor/` | Third-party CrossPilot MV2 sandbox (`vendor/crosspilot/`) & Addoncrop YouTube Downloader (`vendor/youtube-downloader/`) | Updating bundled YouTube integration (see [youtube-crosspilot-boundary.md](map/objects/extension-core/youtube-crosspilot-boundary.md)) |
 | `manifests/` | `base.json` + `chrome.json` (MV3) + `firefox.json` (MV2) overrides | Changing permissions, version, icons, or browser targets |
 | `scripts/` | `build.mjs` (zero-dep builder/packager) and `check.mjs` (syntax, parity, symbols, ICM map checks) | Changing build targets, packaging, or verification checks |

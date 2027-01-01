@@ -16,7 +16,8 @@
     "offscreen",
     "alarms",
     "downloads",
-    "downloads.open"
+    "downloads.open",
+    "nativeMessaging"
   ],
   "host_permissions": [
     "<all_urls>"

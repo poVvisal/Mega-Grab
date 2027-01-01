@@ -2,7 +2,16 @@
 # Capture-download
 
 - [Course Adapters](course-adapters.md) (verified)
+- [MPEG-DASH MPD Engine](dash-engine.md) (verified)
 - [Embed Extractors](embed-extractors.md) (verified)
+- [Filename Templates & Empty-State Diagnostics](filename-template.md) (verified)
+- [Download Ledger, Checkpoints & TTL Cache](ledger.md) (verified)
+- [Image Provenance Metadata Embedder](metadata.md) (verified)
+- [Header-Splice MP4 Merger](mp4-merge.md) (verified)
 - [Media Muxer](muxer.md) (verified)
+- [Social Platform Media Adapters](social-adapters.md) (verified)
+- [Facebook Media Extractor](social-facebook.md) (verified)
 - [Stream Engine](stream-engine.md) (verified)
 - [Stream Utilities](stream-utils.md) (verified)
+- [Subtitle Converter & SDH Stripper](subtitles.md) (verified)
+- [Quality Rules & Track Selector](track-selector.md) (verified)

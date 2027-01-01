@@ -70,6 +70,9 @@
   let crosspilotLoaded = false;
   if (typeof globalThis.importScripts === "function") {
     try {
+      globalThis.importScripts("shared/ledger.js", "shared/bridge-protocol.js", "bridge-client.js");
+    } catch {}
+    try {
       globalThis.importScripts("js/crosspilot-bg.js");
       crosspilotLoaded = true;
     } catch (err) {
@@ -129,6 +132,10 @@
     downloadSubtitles: true,
     organizeFolders: true,
     autoSave: true,
+    embedMetadata: true,
+    stripSdh: false,
+    filenameTemplate: "{title}.{ext}",
+    bridgeSaveDir: "",
   };
 
   const SCRIPT_IDS = ["lgh-isolated", "lgh-main"];
@@ -324,19 +331,22 @@
 
   async function recordRecentDownload(entry = {}) {
     await ensureStateLoaded();
-    const safeLeaf = sanitizeDownloadLeaf(entry.fileName || "download");
-    const folder = inferMediaFolder(entry.folder || "", safeLeaf, entry.mime || "");
-    const rawPath = String(entry.path || "").trim();
+    const proto = globalThis.__LGH_BRIDGE_PROTO__;
+    const cleanEntry = proto?.stripSecretsFromRecord ? proto.stripSecretsFromRecord(entry) : entry;
+    const safeLeaf = sanitizeDownloadLeaf(cleanEntry.fileName || "download");
+    const folder = inferMediaFolder(cleanEntry.folder || "", safeLeaf, cleanEntry.mime || "");
+    const rawPath = String(cleanEntry.path || "").trim();
     const displayPath = rawPath || (cachedSettings.organizeFolders !== false ? `mega-grab/${folder}/${safeLeaf}` : safeLeaf);
+    const mode = cleanEntry.mode === "direct-fs" ? "direct-fs" : cleanEntry.mode === "bridge" ? "bridge" : "downloads";
     const item = {
       id: `rd_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`,
       fileName: safeLeaf,
       path: displayPath,
       folder,
-      size: typeof entry.size === "number" && Number.isFinite(entry.size) && entry.size > 0 ? entry.size : 0,
-      mode: entry.mode === "direct-fs" ? "direct-fs" : "downloads",
-      downloadId: typeof entry.downloadId === "number" ? entry.downloadId : null,
-      savedAt: typeof entry.savedAt === "number" ? entry.savedAt : Date.now(),
+      size: typeof cleanEntry.size === "number" && Number.isFinite(cleanEntry.size) && cleanEntry.size > 0 ? cleanEntry.size : 0,
+      mode,
+      downloadId: typeof cleanEntry.downloadId === "number" ? cleanEntry.downloadId : null,
+      savedAt: typeof cleanEntry.savedAt === "number" ? cleanEntry.savedAt : Date.now(),
     };
     cachedRecentDownloads = [item, ...cachedRecentDownloads].slice(0, MAX_RECENT_DOWNLOADS);
     try {
@@ -507,12 +517,18 @@
             ).sort();
           }
           if (stored?.[STORAGE_KEYS.SETTINGS] && typeof stored[STORAGE_KEYS.SETTINGS] === "object") {
+            const s = stored[STORAGE_KEYS.SETTINGS];
             cachedSettings = {
-              prefetchEnabled: stored[STORAGE_KEYS.SETTINGS].prefetchEnabled !== false,
-              remuxMp4: stored[STORAGE_KEYS.SETTINGS].remuxMp4 !== false,
-              downloadSubtitles: stored[STORAGE_KEYS.SETTINGS].downloadSubtitles !== false,
-              organizeFolders: stored[STORAGE_KEYS.SETTINGS].organizeFolders !== false,
-              autoSave: stored[STORAGE_KEYS.SETTINGS].autoSave !== false,
+              ...DEFAULT_SETTINGS,
+              prefetchEnabled: s.prefetchEnabled !== false,
+              remuxMp4: s.remuxMp4 !== false,
+              downloadSubtitles: s.downloadSubtitles !== false,
+              organizeFolders: s.organizeFolders !== false,
+              autoSave: s.autoSave !== false,
+              embedMetadata: s.embedMetadata !== false,
+              stripSdh: Boolean(s.stripSdh),
+              filenameTemplate: typeof s.filenameTemplate === "string" && s.filenameTemplate.trim() ? s.filenameTemplate : DEFAULT_SETTINGS.filenameTemplate,
+              bridgeSaveDir: typeof s.bridgeSaveDir === "string" ? s.bridgeSaveDir.trim() : "",
             };
           }
           if (stored?.[STORAGE_KEYS.THEME] === "light" || stored?.[STORAGE_KEYS.THEME] === "dark") {
@@ -563,7 +579,7 @@
           {
             id: "lgh-main",
             matches,
-            js: ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"],
+            js: ["stream-utils.js", "shared/metadata.js", "shared/ledger.js", "shared/track-selector.js", "shared/subtitles.js", "shared/filename-template.js", "shared/bridge-protocol.js", "social/facebook.js", "social/adapters.js", "dash.js", "mp4-merge.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"],
             world: "MAIN",
             runAt: "document_start",
             allFrames: true,
@@ -618,11 +634,16 @@
     if (changes[STORAGE_KEYS.SETTINGS]) {
       const next = changes[STORAGE_KEYS.SETTINGS].newValue;
       cachedSettings = {
+        ...DEFAULT_SETTINGS,
         prefetchEnabled: next?.prefetchEnabled !== false,
         remuxMp4: next?.remuxMp4 !== false,
         downloadSubtitles: next?.downloadSubtitles !== false,
         organizeFolders: next?.organizeFolders !== false,
         autoSave: next?.autoSave !== false,
+        embedMetadata: next?.embedMetadata !== false,
+        stripSdh: Boolean(next?.stripSdh),
+        filenameTemplate: typeof next?.filenameTemplate === "string" && next.filenameTemplate.trim() ? next.filenameTemplate : DEFAULT_SETTINGS.filenameTemplate,
+        bridgeSaveDir: typeof next?.bridgeSaveDir === "string" ? next.bridgeSaveDir.trim() : "",
       };
     }
     if (changes[STORAGE_KEYS.THEME]) {
@@ -695,8 +716,8 @@
       await api.scripting.executeScript({
         target: { tabId, frameIds: [frameId] },
         files: isTop
-          ? ["stream-utils.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"]
-          : ["stream-utils.js", "embed-extractors.js", "muxer.js", "engine.js"],
+          ? ["stream-utils.js", "shared/metadata.js", "shared/ledger.js", "shared/track-selector.js", "shared/subtitles.js", "shared/filename-template.js", "shared/bridge-protocol.js", "social/facebook.js", "social/adapters.js", "dash.js", "mp4-merge.js", "embed-extractors.js", "courses/adapters.js", "muxer.js", "engine.js", "shared/ui-core.js", "ui.js"]
+          : ["stream-utils.js", "shared/metadata.js", "shared/track-selector.js", "shared/subtitles.js", "shared/filename-template.js", "dash.js", "mp4-merge.js", "embed-extractors.js", "muxer.js", "engine.js"],
         world: "MAIN",
         injectImmediately: true,
       });
@@ -992,6 +1013,8 @@
     let fileName = "download";
     let folder = "";
     let mime = "application/octet-stream";
+    let expectedSize = 0;
+    let totalBytes = 0;
     let chunks = [];
     let closed = false;
 
@@ -1017,6 +1040,8 @@
         fileName = String(msg.fileName || "download");
         folder = String(msg.folder || "");
         mime = String(msg.mime || "application/octet-stream");
+        expectedSize = typeof msg.expectedSize === "number" && msg.expectedSize > 0 ? msg.expectedSize : 0;
+        totalBytes = 0;
         chunks = [];
         safePost({ type: "started", saveId });
         return;
@@ -1025,7 +1050,9 @@
       if (msg.type === "chunk") {
         try {
           if (typeof msg.b64 === "string" && msg.b64.length > 0) {
-            chunks.push(base64ToUint8Array(msg.b64));
+            const bytes = base64ToUint8Array(msg.b64);
+            totalBytes += bytes.byteLength;
+            chunks.push(bytes);
           }
           safePost({ type: "ack", saveId, seq: msg.seq });
         } catch (err) {
@@ -1038,6 +1065,20 @@
       if (msg.type === "end") {
         let blobUrl = "";
         try {
+          const finalExpected =
+            typeof msg.expectedSize === "number" && msg.expectedSize > 0
+              ? msg.expectedSize
+              : expectedSize;
+          if (finalExpected > 0 && totalBytes !== finalExpected) {
+            chunks = [];
+            safePost({
+              type: "done",
+              saveId,
+              ok: false,
+              error: `Incomplete blob transfer (${totalBytes}/${finalExpected} bytes)`,
+            });
+            return;
+          }
           const blob = new Blob(chunks, { type: mime || "application/octet-stream" });
           chunks = [];
           blobUrl = URL.createObjectURL(blob);
@@ -1256,6 +1297,7 @@
           isTop: frameId === 0,
           theme: cachedTheme,
           settings: cachedSettings,
+          bridgeStatus: frameId === 0 ? (globalThis.__LGH_BRIDGE_CLIENT__?.getStatus?.() || null) : null,
           streams: frameId === 0 ? serializeStreams(entry) : [],
           tasks: frameId === 0 ? serializeTasks(entry) : [],
         });
@@ -1479,22 +1521,237 @@
         return;
       }
 
-      // 6. Cancel running download -> routed to owning frameId
+      // 6. Cancel running download -> routed to owning frameId or Local Bridge
       if (msg.type === "lgh:cancel-download") {
         const tabId = msg.tabId ?? sender.tab?.id ?? -1;
         if (tabId >= 0 && msg.taskId) {
           const entry = getOrCreateTabEntry(tabId);
           const task = entry.tasks.get(msg.taskId);
-          const targetFrameId = typeof task?.ownerFrameId === "number" ? task.ownerFrameId : 0;
-          try {
-            await api.tabs.sendMessage(
-              tabId,
-              { type: "lgh:exec-cancel", taskId: msg.taskId },
-              { frameId: targetFrameId }
-            );
-          } catch {}
+          if (task?.engine === "re" || String(msg.taskId).startsWith("re_")) {
+            globalThis.__LGH_BRIDGE_CLIENT__?.cancelTask?.(msg.taskId);
+            if (task && !task.finished) {
+              const updated = { ...task, state: "cancelled", finished: true, error: "" };
+              entry.tasks.set(msg.taskId, updated);
+              notifyTopFrame(tabId, { type: "lgh:task-updated", task: updated });
+              notifyPopup({ type: "lgh:popup-task-updated", tabId, task: updated });
+            }
+          } else {
+            const targetFrameId = typeof task?.ownerFrameId === "number" ? task.ownerFrameId : 0;
+            try {
+              await api.tabs.sendMessage(
+                tabId,
+                { type: "lgh:exec-cancel", taskId: msg.taskId },
+                { frameId: targetFrameId }
+              );
+            } catch {}
+          }
         }
         sendResponse({ ok: true });
+        return;
+      }
+
+      // 6d. Local Bridge (N_m3u8DL-RE) health check
+      if (msg.type === "lgh:bridge-ping") {
+        const client = globalThis.__LGH_BRIDGE_CLIENT__;
+        if (!client) {
+          sendResponse({ ok: false, connected: false, code: "BRIDGE_CLIENT_MISSING", error: "Bridge client not loaded." });
+          return;
+        }
+        const status = await client.ping();
+        const tabId = msg.tabId ?? sender.tab?.id ?? -1;
+        if (tabId >= 0) {
+          notifyTopFrame(tabId, { type: "lgh:bridge-status", status });
+        }
+        notifyPopup({ type: "lgh:popup-bridge-status", status });
+        sendResponse(status);
+        return;
+      }
+
+      // 6e. Local Bridge (N_m3u8DL-RE) download dispatch (keys kept in memory only, never persisted)
+      if (msg.type === "lgh:bridge-download") {
+        const client = globalThis.__LGH_BRIDGE_CLIENT__;
+        const proto = globalThis.__LGH_BRIDGE_PROTO__;
+        if (!client || !proto) {
+          sendResponse({ ok: false, code: "BRIDGE_CLIENT_MISSING", error: "Bridge client unavailable." });
+          return;
+        }
+        const tabId = msg.tabId ?? sender.tab?.id ?? -1;
+        const entry = tabId >= 0 ? getOrCreateTabEntry(tabId) : null;
+        const targetStream = (entry && msg.streamKey) ? entry.streams.get(msg.streamKey) : null;
+
+        let targetUrl = String(msg.url || "").trim();
+        if (!targetUrl && targetStream) {
+          if (msg.variantId && Array.isArray(targetStream.variants)) {
+            const matched = targetStream.variants.find((v) => v.id === msg.variantId);
+            if (matched?.url) targetUrl = matched.url;
+          }
+          if (!targetUrl) targetUrl = targetStream.url || targetStream.masterUrl || "";
+        }
+        if (!targetUrl) {
+          sendResponse({ ok: false, code: "MISSING_URL", error: "Stream URL unavailable." });
+          return;
+        }
+
+        const rawTitle = msg.customTitle || targetStream?.mediaTitle || sender.tab?.title || targetStream?.pageTitle || "mega-grab-video";
+        const safeSaveName = proto.toSafeSaveName(rawTitle, "mega-grab-video");
+        const headers = {
+          ...(targetStream?.requestHeaders || {}),
+          ...(msg.headers && typeof msg.headers === "object" ? msg.headers : {}),
+        };
+        if (!headers.Referer && !headers.referer && (targetStream?.pageUrl || entry?.topUrl)) {
+          headers.Referer = targetStream?.pageUrl || entry.topUrl;
+        }
+
+        let validated;
+        try {
+          validated = proto.validateDownloadRequest({
+            url: targetUrl,
+            headers,
+            keyMaterial: msg.keyMaterial || "",
+            saveName: safeSaveName,
+            options: {
+              saveDir: cachedSettings.bridgeSaveDir || "",
+              remuxMp4: cachedSettings.remuxMp4 !== false,
+              downloadSubtitles: typeof msg.downloadSubtitle === "boolean"
+                ? msg.downloadSubtitle
+                : cachedSettings.downloadSubtitles !== false,
+            },
+          });
+        } catch (err) {
+          sendResponse({ ok: false, code: "INVALID_REQUEST", error: err?.message || "Invalid bridge download request." });
+          return;
+        }
+
+        const taskId = `re_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+        const startedAt = Date.now();
+        const pushTask = (patch) => {
+          if (!entry) return;
+          const prev = entry.tasks.get(taskId) || {
+            taskId,
+            engine: "re",
+            streamKey: targetStream?.streamKey || msg.streamKey || "",
+            streamId: targetStream?.streamId || "",
+            fileName: safeSaveName,
+            pageTitle: rawTitle,
+            state: "queued",
+            progress: 0,
+            downloadedBytes: 0,
+            totalBytes: 0,
+            doneSegments: 0,
+            totalSegments: 0,
+            speedText: "",
+            etaText: "",
+            finished: false,
+            error: "",
+            errorCode: "",
+            startedAt,
+            ownerFrameId: 0,
+          };
+          const next = { ...prev, ...patch };
+          entry.tasks.set(taskId, next);
+          notifyTopFrame(tabId, { type: "lgh:task-updated", task: next });
+          notifyPopup({ type: "lgh:popup-task-updated", tabId, task: next });
+        };
+
+        pushTask({ state: "queued", progress: 0 });
+
+        const dispatchRes = client.dispatchDownload(
+          { ...validated, taskId },
+          (ev) => {
+            if (!ev || typeof ev !== "object") return;
+            if (ev.type === proto.MSG_TYPES.ACK) {
+              pushTask({ state: ev.queued ? "queued" : "preparing" });
+              return;
+            }
+            if (ev.type === proto.MSG_TYPES.PROGRESS) {
+              const pct = typeof ev.percent === "number" && Number.isFinite(ev.percent)
+                ? Math.max(0, Math.min(100, Math.round(ev.percent)))
+                : undefined;
+              const nextState = ev.phase === "remuxing" ? "remuxing" : "downloading";
+              pushTask({
+                state: nextState,
+                ...(pct !== undefined ? { progress: pct, percent: pct } : {}),
+                ...(ev.speedText ? { speedText: ev.speedText } : {}),
+                ...(ev.etaText ? { etaText: ev.etaText } : {}),
+                ...(typeof ev.doneSegments === "number" ? { doneSegments: ev.doneSegments } : {}),
+                ...(typeof ev.totalSegments === "number" ? { totalSegments: ev.totalSegments } : {}),
+              });
+              return;
+            }
+            if (ev.type === proto.MSG_TYPES.BINARY_NOT_FOUND) {
+              const errMsg = ev.message || "N_m3u8DL-RE binary not found. See bridge/bin/README.md.";
+              pushTask({
+                state: "failed",
+                finished: true,
+                errorCode: proto.MSG_TYPES.BINARY_NOT_FOUND,
+                error: errMsg,
+              });
+              const status = client.getStatus();
+              if (tabId >= 0) notifyTopFrame(tabId, { type: "lgh:bridge-status", status });
+              notifyPopup({ type: "lgh:popup-bridge-status", status });
+              return;
+            }
+            if (ev.type === proto.MSG_TYPES.DONE) {
+              const ok = ev.exitCode === 0 || ev.ok === true;
+              if (ok) {
+                pushTask({ state: "completed", progress: 100, percent: 100, finished: true, error: "", errorCode: "" });
+                const safeMeta = proto.stripSecretsFromRecord({
+                  fileName: ev.fileName || safeSaveName,
+                  path: ev.outputPath || (cachedSettings.bridgeSaveDir ? `${cachedSettings.bridgeSaveDir}/${safeSaveName}` : `mega-grab/video/${safeSaveName}`),
+                  folder: "video",
+                  size: typeof ev.size === "number" ? ev.size : 0,
+                  mode: "bridge",
+                });
+                recordRecentDownload(safeMeta);
+                globalThis.__LGH_LEDGER__?.defaultLedger?.recordReceipt?.(proto.stripSecretsFromRecord({
+                  url: validated.url,
+                  variant: msg.variantId || "re",
+                  fileName: safeMeta.fileName,
+                  size: safeMeta.size,
+                  platform: "bridge",
+                  status: "completed",
+                }))?.catch?.(() => {});
+              } else {
+                const errMsg = proto.redactString(ev.message || `N_m3u8DL-RE exited with code ${ev.exitCode ?? "unknown"}`);
+                pushTask({ state: "failed", finished: true, errorCode: ev.code || "PROCESS_FAILED", error: errMsg });
+              }
+              return;
+            }
+            if (ev.type === proto.MSG_TYPES.ERROR) {
+              const isCancelled = ev.code === "CANCELLED";
+              const errMsg = isCancelled ? "" : proto.redactString(ev.message || "Bridge download error");
+              pushTask({
+                state: isCancelled ? "cancelled" : "failed",
+                finished: true,
+                errorCode: ev.code || "BRIDGE_ERROR",
+                error: errMsg,
+              });
+            }
+          }
+        );
+
+        if (!dispatchRes.ok) {
+          pushTask({
+            state: "failed",
+            finished: true,
+            errorCode: dispatchRes.code || "BRIDGE_NOT_INSTALLED",
+            error: dispatchRes.error || "Local Bridge host is not installed.",
+          });
+          const status = client.getStatus();
+          if (tabId >= 0) notifyTopFrame(tabId, { type: "lgh:bridge-status", status });
+          notifyPopup({ type: "lgh:popup-bridge-status", status });
+          sendResponse({ ok: false, taskId, code: dispatchRes.code, error: dispatchRes.error });
+          return;
+        }
+
+        sendResponse({ ok: true, taskId });
+        return;
+      }
+
+      // 6f. Local Bridge cancel
+      if (msg.type === "lgh:bridge-cancel") {
+        const res = globalThis.__LGH_BRIDGE_CLIENT__?.cancelTask?.(msg.taskId) || { ok: false };
+        sendResponse(res);
         return;
       }
 
@@ -1518,6 +1775,7 @@
           allowedDomains: cachedAllowedDomains,
           settings: cachedSettings,
           theme: cachedTheme,
+          bridgeStatus: globalThis.__LGH_BRIDGE_CLIENT__?.getStatus?.() || null,
           recentDownloads: cachedRecentDownloads,
           streams: entry ? serializeStreams(entry) : [],
           tasks: entry ? serializeTasks(entry) : [],
@@ -1554,10 +1812,11 @@
         return;
       }
 
-      // 9. Settings update (RAM Prefetch / Auto-MP4 Remux / Download Subtitles / Folder Sorting / Auto-save)
+      // 9. Settings update (RAM Prefetch / Auto-MP4 Remux / Download Subtitles / Folder Sorting / Auto-save / Bridge Save Dir)
       if (msg.type === "lgh:popup-set-settings") {
         const patch = msg.settings || {};
         cachedSettings = {
+          ...cachedSettings,
           prefetchEnabled: Object.hasOwn(patch, "prefetchEnabled")
             ? patch.prefetchEnabled !== false
             : cachedSettings.prefetchEnabled,
@@ -1573,6 +1832,9 @@
           autoSave: Object.hasOwn(patch, "autoSave")
             ? patch.autoSave !== false
             : cachedSettings.autoSave,
+          bridgeSaveDir: Object.hasOwn(patch, "bridgeSaveDir")
+            ? String(patch.bridgeSaveDir || "").trim()
+            : (cachedSettings.bridgeSaveDir || ""),
         };
         await api.storage.local.set({ [STORAGE_KEYS.SETTINGS]: cachedSettings });
         sendResponse({ ok: true, settings: cachedSettings });
@@ -1590,18 +1852,14 @@
         return;
       }
 
-      // 11. Prepare silent save receiver (content scripts always connect to background "lgh-save-blob")
+      // 11. Prepare silent save receiver (Chrome MV3 offscreen; Firefox uses native manual save)
       if (msg.type === "lgh:prepare-silent-download") {
         if (!api.downloads?.download) {
           sendResponse({ ok: false, error: "downloads API unavailable" });
           return;
         }
-        if (typeof URL?.createObjectURL === "function") {
-          sendResponse({
-            ok: true,
-            portName: "lgh-save-blob",
-            organizeFolders: cachedSettings.organizeFolders !== false,
-          });
+        if (!api.offscreen?.createDocument) {
+          sendResponse({ ok: false, error: "Manual browser save used on Firefox" });
           return;
         }
         const ready = await ensureOffscreenDocument();
@@ -1635,7 +1893,43 @@
         return;
       }
 
-      // 13. Record / clear / reveal recent downloads
+      // 13. Record / clear / reveal recent downloads & Download Ledger
+      if (msg.type === "lgh:ledger-check") {
+        const ledger = globalThis.__LGH_LEDGER__?.defaultLedger;
+        if (!ledger) {
+          sendResponse({ ok: true, results: {} });
+          return;
+        }
+        const results = await ledger.checkBatch(msg.items || []);
+        sendResponse({ ok: true, results });
+        return;
+      }
+
+      if (msg.type === "lgh:ledger-record") {
+        const ledger = globalThis.__LGH_LEDGER__?.defaultLedger;
+        const receipt = ledger ? await ledger.recordReceipt(msg.entry || {}) : null;
+        sendResponse({ ok: Boolean(receipt), receipt });
+        return;
+      }
+
+      if (msg.type === "lgh:ledger-export") {
+        const ledger = globalThis.__LGH_LEDGER__?.defaultLedger;
+        const json = ledger ? await ledger.exportLedger() : "{}";
+        sendResponse({ ok: true, json });
+        return;
+      }
+
+      if (msg.type === "lgh:ledger-import") {
+        const ledger = globalThis.__LGH_LEDGER__?.defaultLedger;
+        try {
+          const res = ledger ? await ledger.importLedger(msg.json) : { imported: 0 };
+          sendResponse({ ok: true, ...res });
+        } catch (err) {
+          sendResponse({ ok: false, error: err?.message || "Import failed" });
+        }
+        return;
+      }
+
       if (msg.type === "lgh:record-recent-download") {
         const item = await recordRecentDownload(msg.entry || {});
         sendResponse({ ok: true, item });

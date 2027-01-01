@@ -1,0 +1,1 @@
+pass: Stage 03 verified (mock-binary lifecycle passed: BINARY_NOT_FOUND emission, 45.2% + 8.45MB/s + ETA + remuxing stdout parsing, stderr key redaction to <REDACTED>, exit code 0 DONE, and automatic tmpDir cleanup).

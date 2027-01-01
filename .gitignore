@@ -5,6 +5,12 @@ dist/
 *.crx
 *.pem
 
+# Local Bridge binaries & generated host launchers
+bridge/bin/*
+!bridge/bin/README.md
+bridge/megagrab-host.cmd
+bridge/megagrab-host.sh
+
 # Dependencies (none required, ignored defensively)
 node_modules/
 

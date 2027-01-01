@@ -9,6 +9,7 @@ public: true
 depends_on:
   - src/popup.html
   - src/shared/ui-core.js
+  - src/shared/bridge-protocol.js
   - src/background.js
 indirect_hits:
   - "runtime messages lgh:popup-get-state, lgh:popup-set-domain, lgh:popup-set-settings, lgh:popup-*-changed"
@@ -19,7 +20,7 @@ does_not_hit:
   - src/engine.js
   - src/stream-utils.js
 test_path: "scripts/check.mjs"
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 ---
 
 # Toolbar Popup Controller

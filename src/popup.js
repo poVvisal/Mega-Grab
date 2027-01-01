@@ -169,6 +169,16 @@
     controls.append(pauseBtn, retryBtn, primaryActBtn);
     footer.append(metaEl, controls);
 
+    const reBadge = document.createElement("span");
+    reBadge.className = "re-badge";
+    reBadge.textContent = "RE";
+    reBadge.hidden = true;
+
+    const titleWrap = document.createElement("span");
+    titleWrap.style.cssText = "display:inline-flex;align-items:center;min-width:0;flex:1 1 auto;";
+    titleWrap.append(reBadge, title);
+    head.replaceChildren(titleWrap, statusWrap);
+
     const errEl = document.createElement("div");
     errEl.className = "task-error";
     errEl.setAttribute("role", "alert");
@@ -179,6 +189,7 @@
     const ref = {
       card,
       title,
+      reBadge,
       stagePill,
       pctEl,
       pauseBtn,
@@ -275,11 +286,15 @@
     ref.stagePill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
     ref.stagePill.classList.toggle("is-err", task.state === "failed");
 
-    ref.pctEl.textContent = `${stats.pct}%`;
+    const isRe = task.engine === "re";
+    if (ref.reBadge) ref.reBadge.hidden = !isRe;
+
+    const pct = isRe && typeof task.progress === "number" ? task.progress : stats.pct;
+    ref.pctEl.textContent = `${pct}%`;
     ref.pctEl.classList.toggle("is-done", isDone);
     ref.pctEl.classList.toggle("is-err", isErr);
 
-    const canPause = !task.finished && (task.state === "downloading" || task.state === "paused" || task.state === "preparing");
+    const canPause = !isRe && !task.finished && (task.state === "downloading" || task.state === "paused" || task.state === "preparing");
     ref.pauseBtn.hidden = !canPause;
     if (canPause) {
       const mode = isPaused ? "resume" : "pause";
@@ -291,32 +306,48 @@
       }
     }
 
-    ref.retryBtn.hidden = !(isErr && Boolean(task.streamKey));
+    ref.retryBtn.hidden = !(isErr && !isRe && Boolean(task.streamKey));
 
     const actText = task.finished ? "Clear" : "Cancel";
     if (ref.primaryActBtn.textContent !== actText) {
       ref.primaryActBtn.textContent = actText;
     }
 
-    ref.track.setAttribute("aria-valuenow", String(stats.pct));
+    ref.track.setAttribute("aria-valuenow", String(pct));
     ref.track.setAttribute("aria-label", `${labelName} download progress`);
-    ref.fill.style.transform = `scaleX(${Math.max(0, Math.min(1, stats.pct / 100))})`;
+    ref.fill.style.transform = `scaleX(${Math.max(0, Math.min(1, pct / 100))})`;
     ref.fill.classList.toggle("is-done", isDone);
     ref.fill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
     ref.fill.classList.toggle("is-err", task.state === "failed");
 
-    const metaParts = [stats.sizeStr];
+    const metaParts = [isRe ? "" : stats.sizeStr];
     if (stats.totalSegs > 0 && !task.finished) metaParts.push(`${stats.doneSegs}/${stats.totalSegs} segs`);
-    if (stats.speedStr) metaParts.push(stats.speedStr);
-    if (stats.etaStr) metaParts.push(`~${stats.etaStr}`);
+    const speedDisplay = (isRe && task.speedText) ? task.speedText : stats.speedStr;
+    const etaDisplay = (isRe && task.etaText) ? task.etaText : stats.etaStr;
+    if (speedDisplay) metaParts.push(speedDisplay);
+    if (etaDisplay) metaParts.push(`~${etaDisplay}`);
     const metaText = metaParts.filter(Boolean).join(" · ");
     ref.metaEl.textContent = metaText;
     ref.metaEl.title = metaText;
 
     const errMsg = (task.state === "failed" && task.error) ? String(task.error) : "";
     ref.errEl.hidden = !errMsg;
-    if (errMsg && ref.errEl.textContent !== errMsg) {
-      ref.errEl.textContent = errMsg;
+    if (errMsg) {
+      const needsSetup = task.errorCode === "BINARY_NOT_FOUND" || task.errorCode === "BRIDGE_NOT_INSTALLED";
+      const sig = `${errMsg}|${needsSetup ? 1 : 0}`;
+      if (ref.errEl.dataset.sig !== sig) {
+        ref.errEl.dataset.sig = sig;
+        ref.errEl.replaceChildren(document.createTextNode(errMsg));
+        if (needsSetup) {
+          const setupLink = document.createElement("a");
+          setupLink.className = "bridge-setup-link";
+          setupLink.href = globalThis.__LGH_BRIDGE_PROTO__?.BRIDGE_SETUP_URL || "https://github.com/poVvisal/Mega-Grab/blob/main/bridge/bin/README.md";
+          setupLink.target = "_blank";
+          setupLink.rel = "noopener noreferrer";
+          setupLink.textContent = "Setup guide";
+          ref.errEl.appendChild(setupLink);
+        }
+      }
     }
   }
 
@@ -430,7 +461,7 @@
     const hiddenSmallCount = unclaimed.filter(isBelowMinSize).length;
     const sizeFiltered = showSmallMedia ? unclaimed : unclaimed.filter((s) => !isBelowMinSize(s));
 
-    const counts = { video: 0, audio: 0, file: 0 };
+    const counts = { video: 0, image: 0, audio: 0, file: 0 };
     for (const s of sizeFiltered) {
       const c = getStreamCategory(s);
       if (counts[c] !== undefined) counts[c]++;
@@ -466,6 +497,7 @@
       const tabDefs = [
         { id: "all", label: `All (${sizeFiltered.length})` },
         ...(counts.video > 0 ? [{ id: "video", label: `Video (${counts.video})` }] : []),
+        ...(counts.image > 0 ? [{ id: "image", label: `Images (${counts.image})` }] : []),
         ...(counts.audio > 0 ? [{ id: "audio", label: `Audio (${counts.audio})` }] : []),
         ...(counts.file > 0 ? [{ id: "file", label: `Files (${counts.file})` }] : []),
       ];
@@ -503,6 +535,7 @@
     const groups = activeCategoryFilter === "all"
       ? [
           { id: "video", title: "Videos", items: streams.filter((s) => getStreamCategory(s) === "video") },
+          { id: "image", title: "Images", items: streams.filter((s) => getStreamCategory(s) === "image") },
           { id: "audio", title: "Audio", items: streams.filter((s) => getStreamCategory(s) === "audio") },
           { id: "file", title: "Files", items: streams.filter((s) => getStreamCategory(s) === "file") },
         ].filter((g) => g.items.length > 0)
@@ -529,7 +562,7 @@
 
         const glyph = document.createElement("div");
         glyph.className = "media-glyph";
-        glyph.innerHTML = lucideIcon(cat === "audio" ? "music" : cat === "file" ? "fileText" : "film", 15, 2);
+        glyph.innerHTML = lucideIcon(cat === "audio" ? "music" : cat === "image" ? "camera" : cat === "file" ? "fileText" : "film", 15, 2);
 
         const copy = document.createElement("div");
         copy.className = "stream-copy";
@@ -605,8 +638,23 @@
         const dlBtn = document.createElement("button");
         dlBtn.type = "button";
         dlBtn.className = "action-btn is-primary";
-        dlBtn.innerHTML = `${lucideIcon("download", 14, 2.1)}<span>Download</span>`;
-        dlBtn.addEventListener("click", () => startTask(false));
+        if (s.hasUnsupportedDrm) {
+          const drmTip = s.drmReason || "DRM-protected stream cannot be downloaded";
+          const drmPill = document.createElement("span");
+          drmPill.className = "meta-badge";
+          drmPill.textContent = "DRM";
+          drmPill.title = drmTip;
+          drmPill.style.cssText = "background:var(--lgh-danger-soft,rgba(239,68,68,.16));color:var(--lgh-danger,#ef4444);border:1px solid currentColor;padding:1px 6px;border-radius:999px;font-size:10px;font-weight:700;margin-left:6px;";
+          name.appendChild(drmPill);
+          dlBtn.disabled = true;
+          dlBtn.title = drmTip;
+          dlBtn.innerHTML = `${lucideIcon("lock", 14, 2)}<span>DRM</span>`;
+          queueBtn.disabled = true;
+          queueBtn.title = drmTip;
+        } else {
+          dlBtn.innerHTML = `${lucideIcon("download", 14, 2.1)}<span>Download</span>`;
+          dlBtn.addEventListener("click", () => startTask(false));
+        }
 
         if (isCompact) {
           const compactActions = document.createElement("div");
@@ -703,6 +751,132 @@
         }
         actions.append(queueBtn, dlBtn);
         card.appendChild(actions);
+
+        // Local Bridge (N_m3u8DL-RE) secondary actions: Send to RE + optional --key + Copy CLI
+        const bridgeProto = globalThis.__LGH_BRIDGE_PROTO__;
+        const streamTargetUrl = s.url || s.masterUrl || "";
+        if (bridgeProto && streamTargetUrl && /^https?:\/\//i.test(streamTargetUrl)) {
+          const bridgeRow = document.createElement("div");
+          bridgeRow.className = "bridge-row";
+
+          const isBinaryMissing = popupState.bridgeStatus?.code === "BINARY_NOT_FOUND" || popupState.bridgeStatus?.binaryFound === false;
+
+          const sendReBtn = document.createElement("button");
+          sendReBtn.type = "button";
+          sendReBtn.className = "bridge-btn";
+          sendReBtn.innerHTML = `${lucideIcon("terminal", 12, 2)}<span>Send to RE</span>`;
+          if (isBinaryMissing) {
+            sendReBtn.disabled = true;
+            sendReBtn.title = "N_m3u8DL-RE binary not found. Place it in bridge/bin/ or set N_M3U8DL_RE_PATH.";
+          } else {
+            sendReBtn.title = "Dispatch stream to local N_m3u8DL-RE bridge";
+          }
+
+          const keyToggleBtn = document.createElement("button");
+          keyToggleBtn.type = "button";
+          keyToggleBtn.className = "bridge-btn";
+          keyToggleBtn.innerHTML = `${lucideIcon("key", 12, 2)}<span>Key</span>`;
+          keyToggleBtn.title = "Optional user-supplied --key (KID:KEY or KEY, in-memory only)";
+          keyToggleBtn.disabled = isBinaryMissing;
+
+          const copyCliBtn = document.createElement("button");
+          copyCliBtn.type = "button";
+          copyCliBtn.className = "bridge-btn";
+          copyCliBtn.innerHTML = `${lucideIcon("copy", 12, 2)}<span>Copy CLI</span>`;
+          copyCliBtn.title = "Copy redacted N_m3u8DL-RE CLI command";
+
+          const keyRow = document.createElement("div");
+          keyRow.className = "bridge-key-row";
+          keyRow.hidden = true;
+          const keyInput = document.createElement("input");
+          keyInput.type = "password";
+          keyInput.autocomplete = "off";
+          keyInput.spellcheck = false;
+          keyInput.className = "bridge-key-input";
+          keyInput.placeholder = "Optional KID:KEY or KEY (never saved)";
+          keyInput.setAttribute("aria-label", "Optional decryption key for N_m3u8DL-RE");
+          keyRow.appendChild(keyInput);
+
+          keyToggleBtn.addEventListener("click", () => {
+            keyRow.hidden = !keyRow.hidden;
+            if (!keyRow.hidden) keyInput.focus();
+          });
+
+          const resolveReUrl = () => {
+            const chosenVariant = selectEl ? selectEl.value : (savedVariants[s.streamKey] || s.defaultVariantId || null);
+            if (chosenVariant && Array.isArray(s.variants)) {
+              const v = s.variants.find((item) => item.id === chosenVariant);
+              if (v?.url) return { url: v.url, variantId: chosenVariant };
+            }
+            return { url: streamTargetUrl, variantId: chosenVariant };
+          };
+
+          sendReBtn.addEventListener("click", async () => {
+            const { url, variantId } = resolveReUrl();
+            const rawKey = keyInput.value.trim();
+            keyInput.value = "";
+            keyRow.hidden = true;
+            const wantSub = subCheckEl ? Boolean(subCheckEl.checked) : (popupState.settings?.downloadSubtitles !== false);
+            const res = await api.runtime.sendMessage({
+              type: "lgh:bridge-download",
+              tabId: popupState.tabId,
+              streamKey: s.streamKey,
+              variantId,
+              url,
+              keyMaterial: rawKey,
+              downloadSubtitle: wantSub,
+              customTitle: primaryTitle,
+            }).catch(() => null);
+            if (res?.ok === false) {
+              showToast(res.error || "Bridge dispatch failed.", "error");
+            } else {
+              showToast("Dispatched to N_m3u8DL-RE.", "ok");
+            }
+          });
+
+          copyCliBtn.addEventListener("click", async () => {
+            try {
+              const { url } = resolveReUrl();
+              const headers = { ...(s.requestHeaders || {}) };
+              if (!headers.Referer && !headers.referer && (s.pageUrl || popupState.tabUrl)) {
+                headers.Referer = s.pageUrl || popupState.tabUrl;
+              }
+              const args = bridgeProto.buildN_m3u8DLArgs({
+                url,
+                headers,
+                saveName: bridgeProto.toSafeSaveName(primaryTitle, "mega-grab-video"),
+                options: {
+                  saveDir: popupState.settings?.bridgeSaveDir || "~/Downloads/mega-grab/video",
+                  remuxMp4: popupState.settings?.remuxMp4 !== false,
+                  downloadSubtitles: subCheckEl ? Boolean(subCheckEl.checked) : (popupState.settings?.downloadSubtitles !== false),
+                },
+              }, { hasFfmpeg: true });
+              const isWin = /Win/i.test(navigator.platform || navigator.userAgent || "");
+              const cmd = bridgeProto.formatShellCommand("N_m3u8DL-RE", args, {
+                shell: isWin ? "powershell" : "posix",
+                redact: true,
+              });
+              await navigator.clipboard.writeText(cmd);
+              showToast("Copied N_m3u8DL-RE command.", "ok");
+            } catch (err) {
+              showToast(err?.message || "Could not copy CLI command.", "error");
+            }
+          });
+
+          bridgeRow.append(sendReBtn, keyToggleBtn, copyCliBtn);
+          if (isBinaryMissing) {
+            const setupLink = document.createElement("a");
+            setupLink.className = "bridge-setup-link";
+            setupLink.href = bridgeProto.BRIDGE_SETUP_URL;
+            setupLink.target = "_blank";
+            setupLink.rel = "noopener noreferrer";
+            setupLink.textContent = "Install binary";
+            bridgeRow.appendChild(setupLink);
+          }
+          bridgeRow.appendChild(keyRow);
+          card.appendChild(bridgeRow);
+        }
+
         list.appendChild(card);
       }
     }
@@ -1038,6 +1212,43 @@
     }
   }
 
+  function renderBridgeSettingsCard() {
+    const iconEl = document.getElementById("bridge-icon");
+    const badgeEl = document.getElementById("bridge-status-badge");
+    const textEl = document.getElementById("bridge-status-text");
+    const hintEl = document.getElementById("bridge-status-hint");
+    const dirInput = document.getElementById("bridge-save-dir");
+    if (!badgeEl || !textEl || !hintEl) return;
+
+    if (iconEl) iconEl.innerHTML = lucideIcon("terminal", 14, 2);
+    if (dirInput && document.activeElement !== dirInput) {
+      dirInput.value = popupState.settings?.bridgeSaveDir || "";
+    }
+
+    const st = popupState.bridgeStatus;
+    if (!st || !st.checked) {
+      badgeEl.dataset.state = "neutral";
+      textEl.textContent = "Not tested";
+      hintEl.textContent = "Optional native CLI handoff. Click Test Bridge to check host, N_m3u8DL-RE, and ffmpeg.";
+      return;
+    }
+    if (st.connected && st.binaryFound) {
+      badgeEl.dataset.state = "ok";
+      textEl.textContent = st.ffmpegFound ? "Ready (+ffmpeg)" : "Ready";
+      hintEl.textContent = `Host v${st.hostVersion || "1"} connected · Binary: ${st.binaryPath || "N_m3u8DL-RE"}`;
+      return;
+    }
+    if (st.connected && (st.code === "BINARY_NOT_FOUND" || st.binaryFound === false)) {
+      badgeEl.dataset.state = "warn";
+      textEl.textContent = "Binary missing";
+      hintEl.textContent = "Bridge connected, but N_m3u8DL-RE binary was not found. Follow Setup guide to install.";
+      return;
+    }
+    badgeEl.dataset.state = "warn";
+    textEl.textContent = "Not installed";
+    hintEl.textContent = st.error || "Run node bridge/install-host.mjs --chrome-id=<ID> to register the host.";
+  }
+
   document.addEventListener("DOMContentLoaded", async () => {
     toastCtrl = createToastController(document.getElementById("popup-toast"));
 
@@ -1118,6 +1329,40 @@
       await globalThis.__LGH_FS__?.clearSavedDirHandle?.();
       await renderDirectFolderCard();
       showToast("Direct Save Folder cleared");
+    });
+
+    document.getElementById("bridge-test-btn")?.addEventListener("click", async () => {
+      const btn = document.getElementById("bridge-test-btn");
+      if (btn) btn.disabled = true;
+      try {
+        const status = await api.runtime.sendMessage({
+          type: "lgh:bridge-ping",
+          tabId: popupState.tabId,
+        }).catch(() => ({ ok: false, connected: false, code: "BRIDGE_NOT_INSTALLED", error: "Bridge check failed." }));
+        popupState.bridgeStatus = { ...(status || {}), checked: true };
+        renderBridgeSettingsCard();
+        renderStreams(true);
+        if (status?.connected && status?.binaryFound) {
+          showToast("Local Bridge ready.", "ok");
+        } else if (status?.code === "BINARY_NOT_FOUND" || status?.binaryFound === false) {
+          showToast("N_m3u8DL-RE binary not found.", "error");
+        } else {
+          showToast(status?.error || "Bridge host not installed.", "error");
+        }
+      } finally {
+        if (btn) btn.disabled = false;
+      }
+    });
+
+    document.getElementById("bridge-save-dir-btn")?.addEventListener("click", async () => {
+      const input = document.getElementById("bridge-save-dir");
+      const bridgeSaveDir = (input?.value || "").trim();
+      popupState.settings = { ...(popupState.settings || {}), bridgeSaveDir };
+      await api.runtime.sendMessage({
+        type: "lgh:popup-set-settings",
+        settings: { bridgeSaveDir },
+      }).catch(() => {});
+      showToast(bridgeSaveDir ? "Bridge save dir updated." : "Bridge save dir reset to default.", "ok");
     });
 
     document.getElementById("theme-toggle").addEventListener("click", () => {
@@ -1208,6 +1453,7 @@
       }
     }
     renderAll();
+    renderBridgeSettingsCard();
 
     document.getElementById("site-btn").addEventListener("click", async () => {
       if (!popupState.supported || !popupState.baseDomain) return;
@@ -1251,6 +1497,10 @@
         popupState.tasks = msg.tasks;
         renderTasks();
         renderStreams();
+      } else if (msg.type === "lgh:popup-bridge-status" && msg.status) {
+        popupState.bridgeStatus = { ...msg.status, checked: true };
+        renderBridgeSettingsCard();
+        renderStreams(true);
       }
     });
   });

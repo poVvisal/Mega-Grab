@@ -8,6 +8,8 @@ anchor: "function syncDynamicContentScripts()"
 public: true
 depends_on:
   - src/bridge.js
+  - src/bridge-client.js
+  - src/shared/bridge-protocol.js
   - src/engine.js
   - src/ui.js
   - src/offscreen-blobs.js
@@ -23,7 +25,7 @@ does_not_hit:
   - src/muxer.js
   - src/shared/tokens.css
 test_path: "scripts/check.mjs"
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 ---
 
 # Background Controller

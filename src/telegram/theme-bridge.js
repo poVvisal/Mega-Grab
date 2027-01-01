@@ -7,6 +7,7 @@
   const RECENT_KEY = "lgh_recent_downloads";
   const api = globalThis.browser ?? globalThis.chrome;
   const root = document.documentElement;
+  const isFirefox = /\bFirefox\//i.test(navigator.userAgent || "");
 
   const emitRecentDownloads = (items) => {
     const list = Array.isArray(items) ? items : [];
@@ -14,8 +15,8 @@
   };
 
   const applySettingsFlags = (settings) => {
-    const organizeEnabled = settings?.organizeFolders !== false;
-    const autoSaveEnabled = settings?.autoSave !== false;
+    const organizeEnabled = !isFirefox && settings?.organizeFolders !== false;
+    const autoSaveEnabled = !isFirefox && settings?.autoSave !== false;
     root.dataset.lghOrganizeFolders = organizeEnabled ? "true" : "false";
     root.dataset.lghAutoSave = autoSaveEnabled ? "true" : "false";
   };
@@ -36,6 +37,45 @@
       parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
     }
     return btoa(parts.join(""));
+  };
+
+  // Firefox ISOLATED content scripts receive MAIN-world ArrayBuffers via Xray
+  // wrappers, where `value instanceof ArrayBuffer` is false across realms.
+  const extractChunkBytes = (value) => {
+    if (!value) return new Uint8Array(0);
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const byteLength = typeof value.byteLength === "number" ? value.byteLength : 0;
+    if (byteLength > 0) {
+      try {
+        if (value.buffer && typeof value.byteOffset === "number") {
+          const view = new Uint8Array(value.buffer, value.byteOffset, byteLength);
+          if (view.byteLength === byteLength) return view;
+        } else {
+          const view = new Uint8Array(value);
+          if (view.byteLength === byteLength) return view;
+        }
+      } catch {}
+      try {
+        if (typeof structuredClone === "function") {
+          const cloned = structuredClone(value);
+          if (cloned instanceof ArrayBuffer) return new Uint8Array(cloned);
+          if (ArrayBuffer.isView(cloned)) {
+            return new Uint8Array(cloned.buffer, cloned.byteOffset, cloned.byteLength);
+          }
+        }
+      } catch {}
+      try {
+        if (typeof value.slice === "function") {
+          const view = new Uint8Array(value.slice(0));
+          if (view.byteLength === byteLength) return view;
+        }
+      } catch {}
+    }
+    return new Uint8Array(0);
   };
 
   const isValidTheme = (value) => value === "light" || value === "dark";
@@ -174,6 +214,7 @@
             fileName: detail.fileName || "download",
             folder: detail.folder || "",
             mime: detail.mime || "application/octet-stream",
+            expectedSize: typeof detail.expectedSize === "number" && detail.expectedSize >= 0 ? detail.expectedSize : 0,
             organizeFolders: prep.organizeFolders !== false,
           });
         } catch (err) {
@@ -188,12 +229,25 @@
       const port = activeSavePorts.get(saveId);
       if (!port) return;
       try {
-        const bytes = detail.buffer instanceof ArrayBuffer ? new Uint8Array(detail.buffer) : new Uint8Array(0);
+        const expectedBytes = typeof detail.byteLength === "number" && detail.byteLength >= 0 ? detail.byteLength : 0;
+        let b64 = "";
+        if (typeof detail.b64 === "string") {
+          if (expectedBytes > 0 && !detail.b64.length) {
+            throw new Error(`Empty base64 chunk (expected ${expectedBytes} bytes)`);
+          }
+          b64 = detail.b64;
+        } else {
+          const bytes = extractChunkBytes(detail.buffer);
+          if (expectedBytes > 0 && bytes.byteLength !== expectedBytes) {
+            throw new Error(`Chunk transfer mismatch (${bytes.byteLength}/${expectedBytes} bytes)`);
+          }
+          b64 = bytes.length ? bytesToBase64(bytes) : "";
+        }
         port.postMessage({
           type: "chunk",
           saveId,
           seq: detail.seq,
-          b64: bytes.length ? bytesToBase64(bytes) : "",
+          b64,
         });
       } catch (err) {
         activeSavePorts.delete(saveId);
@@ -208,7 +262,11 @@
       const port = activeSavePorts.get(saveId);
       if (!port) return;
       try {
-        port.postMessage({ type: "end", saveId });
+        port.postMessage({
+          type: "end",
+          saveId,
+          expectedSize: typeof detail.expectedSize === "number" && detail.expectedSize >= 0 ? detail.expectedSize : 0,
+        });
       } catch (err) {
         activeSavePorts.delete(saveId);
         try { port.disconnect(); } catch {}

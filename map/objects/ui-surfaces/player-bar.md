@@ -9,6 +9,7 @@ public: true
 depends_on:
   - src/shared/ui-core.js
   - src/shared/tokens.css
+  - src/shared/bridge-protocol.js
   - src/bridge.js
 indirect_hits:
   - "Open Shadow DOM host #lgh-universal-bar-host on top frame only"
@@ -19,7 +20,7 @@ does_not_hit:
   - src/telegram/content.js
   - src/firefox-chrome-shim.js
 test_path: "scripts/check.mjs"
-last_verified: 2026-12-31
+last_verified: 2027-01-01
 ---
 
 # Universal Player Bar

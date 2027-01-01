@@ -12,7 +12,7 @@ Closed node types and frontmatter rules for `map/`. Templates live in [../_templ
 ## Object card frontmatter contract
 
 - `type: object`
-- `cluster:` one of `capture-download`, `extension-core`, `ui-surfaces`, `telegram`, `build-release`
+- `cluster:` one of `capture-download`, `extension-core`, `ui-surfaces`, `telegram`, `build-release`, `bridge`
 - `universe:` `live`, `leftover`, or `ghost`
 - `status:` `verified`, `stale`, or `stub` (`verified` requires a resolving `anchor` and `last_verified`)
 - `path:` repo-root-relative path to the source file (single source of truth)

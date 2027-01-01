@@ -21,6 +21,7 @@
   const CH_TO_MAIN = "lgh:iso->main";
 
   const root = document.documentElement;
+  const isFirefox = /\bFirefox\//i.test(navigator.userAgent || "");
   const activeProxyPorts = new Map();
   const activeSavePorts = new Map();
 
@@ -31,6 +32,45 @@
       parts.push(String.fromCharCode.apply(null, bytes.subarray(i, i + CHUNK)));
     }
     return btoa(parts.join(""));
+  }
+
+  // Firefox ISOLATED content scripts receive MAIN-world ArrayBuffers via Xray
+  // wrappers, where `value instanceof ArrayBuffer` is false across realms.
+  function extractChunkBytes(value) {
+    if (!value) return new Uint8Array(0);
+    if (value instanceof Uint8Array) return value;
+    if (value instanceof ArrayBuffer) return new Uint8Array(value);
+    if (ArrayBuffer.isView(value)) {
+      return new Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+    }
+    const byteLength = typeof value.byteLength === "number" ? value.byteLength : 0;
+    if (byteLength > 0) {
+      try {
+        if (value.buffer && typeof value.byteOffset === "number") {
+          const view = new Uint8Array(value.buffer, value.byteOffset, byteLength);
+          if (view.byteLength === byteLength) return view;
+        } else {
+          const view = new Uint8Array(value);
+          if (view.byteLength === byteLength) return view;
+        }
+      } catch {}
+      try {
+        if (typeof structuredClone === "function") {
+          const cloned = structuredClone(value);
+          if (cloned instanceof ArrayBuffer) return new Uint8Array(cloned);
+          if (ArrayBuffer.isView(cloned)) {
+            return new Uint8Array(cloned.buffer, cloned.byteOffset, cloned.byteLength);
+          }
+        }
+      } catch {}
+      try {
+        if (typeof value.slice === "function") {
+          const view = new Uint8Array(value.slice(0));
+          if (view.byteLength === byteLength) return view;
+        }
+      } catch {}
+    }
+    return new Uint8Array(0);
   }
 
   const isValidTheme = (v) => v === "light" || v === "dark";
@@ -79,8 +119,8 @@
           prefetchEnabled: state.settings?.prefetchEnabled !== false,
           remuxMp4: state.settings?.remuxMp4 !== false,
           downloadSubtitles: state.settings?.downloadSubtitles !== false,
-          organizeFolders: state.settings?.organizeFolders !== false,
-          autoSave: state.settings?.autoSave !== false,
+          organizeFolders: !isFirefox && state.settings?.organizeFolders !== false,
+          autoSave: !isFirefox && state.settings?.autoSave !== false,
         },
         streams: Array.isArray(state.streams) ? state.streams : [],
         tasks: Array.isArray(state.tasks) ? state.tasks : [],
@@ -118,8 +158,8 @@
           prefetchEnabled: next?.prefetchEnabled !== false,
           remuxMp4: next?.remuxMp4 !== false,
           downloadSubtitles: next?.downloadSubtitles !== false,
-          organizeFolders: next?.organizeFolders !== false,
-          autoSave: next?.autoSave !== false,
+          organizeFolders: !isFirefox && next?.organizeFolders !== false,
+          autoSave: !isFirefox && next?.autoSave !== false,
         },
       });
     }
@@ -142,6 +182,7 @@
       msg.type === "lgh:streams-changed" ||
       msg.type === "lgh:task-updated" ||
       msg.type === "lgh:tasks-changed" ||
+      msg.type === "lgh:bridge-status" ||
       msg.type === "lgh:exec-download" ||
       msg.type === "lgh:exec-cancel" ||
       msg.type === "lgh:exec-pause" ||
@@ -260,6 +301,7 @@
             fileName: detail.fileName || "download",
             folder: detail.folder || "",
             mime: detail.mime || "application/octet-stream",
+            expectedSize: typeof detail.expectedSize === "number" && detail.expectedSize >= 0 ? detail.expectedSize : 0,
             organizeFolders: prep.organizeFolders !== false,
           });
         } catch (err) {
@@ -274,12 +316,25 @@
       const port = activeSavePorts.get(saveId);
       if (!port) return;
       try {
-        const bytes = detail.buffer instanceof ArrayBuffer ? new Uint8Array(detail.buffer) : new Uint8Array(0);
+        const expectedBytes = typeof detail.byteLength === "number" && detail.byteLength >= 0 ? detail.byteLength : 0;
+        let b64 = "";
+        if (typeof detail.b64 === "string") {
+          if (expectedBytes > 0 && !detail.b64.length) {
+            throw new Error(`Empty base64 chunk (expected ${expectedBytes} bytes)`);
+          }
+          b64 = detail.b64;
+        } else {
+          const bytes = extractChunkBytes(detail.buffer);
+          if (expectedBytes > 0 && bytes.byteLength !== expectedBytes) {
+            throw new Error(`Chunk transfer mismatch (${bytes.byteLength}/${expectedBytes} bytes)`);
+          }
+          b64 = bytes.length ? bytesToBase64(bytes) : "";
+        }
         port.postMessage({
           type: "chunk",
           saveId,
           seq: detail.seq,
-          b64: bytes.length ? bytesToBase64(bytes) : "",
+          b64,
         });
       } catch (err) {
         activeSavePorts.delete(saveId);
@@ -294,7 +349,11 @@
       const port = activeSavePorts.get(saveId);
       if (!port) return;
       try {
-        port.postMessage({ type: "end", saveId });
+        port.postMessage({
+          type: "end",
+          saveId,
+          expectedSize: typeof detail.expectedSize === "number" && detail.expectedSize >= 0 ? detail.expectedSize : 0,
+        });
       } catch (err) {
         activeSavePorts.delete(saveId);
         try { port.disconnect(); } catch {}
@@ -375,6 +434,45 @@
       try {
         api.runtime.sendMessage({
           type: "lgh:cancel-download",
+          taskId: detail.taskId,
+        })?.catch?.(() => {});
+      } catch {}
+      return;
+    }
+
+    if (type === "bridge-ping") {
+      try {
+        api.runtime.sendMessage({ type: "lgh:bridge-ping" })
+          ?.then?.((res) => {
+            if (res) emitToMain("lgh:bridge-status", { status: res });
+          })
+          ?.catch?.(() => {});
+      } catch {}
+      return;
+    }
+
+    if (type === "bridge-download") {
+      try {
+        api.runtime.sendMessage({
+          type: "lgh:bridge-download",
+          streamKey: detail.streamKey || null,
+          variantId: detail.variantId || null,
+          url: detail.url || "",
+          headers: detail.headers || null,
+          keyMaterial: detail.keyMaterial || "",
+          downloadSubtitle: typeof detail.downloadSubtitle === "boolean" ? detail.downloadSubtitle : undefined,
+          customTitle: detail.customTitle || "",
+        })?.then?.((res) => {
+          emitToMain("lgh:bridge-result", res || { ok: false });
+        })?.catch?.(() => {});
+      } catch {}
+      return;
+    }
+
+    if (type === "bridge-cancel") {
+      try {
+        api.runtime.sendMessage({
+          type: "lgh:bridge-cancel",
           taskId: detail.taskId,
         })?.catch?.(() => {});
       } catch {}

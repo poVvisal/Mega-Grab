@@ -18,6 +18,7 @@
     "alarms",
     "downloads",
     "downloads.open",
+    "nativeMessaging",
     "webRequest",
     "<all_urls>"
   ],
@@ -31,6 +32,9 @@
   "background": {
     "scripts": [
       "firefox-chrome-shim.js",
+      "shared/ledger.js",
+      "shared/bridge-protocol.js",
+      "bridge-client.js",
       "background.js",
       "js/vendor/runtime.js",
       "js/vendor/all.js",

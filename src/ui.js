@@ -42,7 +42,8 @@
 
   let frameAllowed = false;
   let currentTheme = getSystemTheme();
-  let settings = { prefetchEnabled: true, remuxMp4: true, downloadSubtitles: true };
+  let settings = { prefetchEnabled: true, remuxMp4: true, downloadSubtitles: true, bridgeSaveDir: "" };
+  let bridgeStatus = null;
 
   let streams = [];
   const tasks = new Map();
@@ -1239,6 +1240,13 @@
     controls.append(pauseBtn, retryBtn, actBtn);
     footer.append(metaEl, controls);
 
+    const reBadge = document.createElement("span");
+    reBadge.className = "lgh-re-badge";
+    reBadge.textContent = "RE";
+    reBadge.style.cssText = "display:inline-flex;align-items:center;padding:1px 5px;margin-right:5px;border-radius:4px;border:1px solid var(--lgh-border-strong);background:var(--lgh-surface-subtle);color:var(--lgh-accent);font:700 10px/1.2 var(--lgh-font-mono);";
+    reBadge.hidden = true;
+    top.insertBefore(reBadge, title);
+
     const errEl = document.createElement("div");
     errEl.className = "lgh-task-error";
     errEl.setAttribute("role", "alert");
@@ -1249,6 +1257,7 @@
     const ref = {
       card,
       title,
+      reBadge,
       stagePill,
       pctEl,
       pauseBtn,
@@ -1300,6 +1309,41 @@
     return ref;
   }
 
+  // Phase 4.5: Power-user hotkeys (Alt+G = grab best video, Alt+Shift+G = grab all / course ripper)
+  window.addEventListener("keydown", (ev) => {
+    if (!ev.altKey || ev.ctrlKey || ev.metaKey) return;
+    if (String(ev.key || "").toLowerCase() !== "g") return;
+    const tag = (ev.target?.tagName || "").toUpperCase();
+    if (tag === "INPUT" || tag === "TEXTAREA" || ev.target?.isContentEditable) return;
+    const eligible = Array.from(streams.values()).filter((s) => s && !s.hasUnsupportedDrm);
+    if (!eligible.length) return;
+    ev.preventDefault();
+    if (ev.shiftKey) {
+      let count = 0;
+      for (const s of eligible) {
+        const chosen = selectedVariants.get(s.streamKey) || s.defaultVariantId || null;
+        postToBridge("trigger-download", {
+          streamKey: s.streamKey,
+          variantId: chosen,
+          includeAudio: true,
+          queued: count > 0,
+        });
+        count++;
+      }
+      showBarToast(`Queued ${count} item${count === 1 ? "" : "s"} for download.`, "ok");
+    } else {
+      const best = eligible.find((s) => getStreamCategory(s) === "video") || eligible[0];
+      const chosen = selectedVariants.get(best.streamKey) || best.defaultVariantId || null;
+      postToBridge("trigger-download", {
+        streamKey: best.streamKey,
+        variantId: chosen,
+        includeAudio: true,
+        queued: false,
+      });
+      showBarToast("Download started (Alt+G).", "ok");
+    }
+  });
+
   function patchTaskCard(ref, task) {
     ref.task = task;
     const stats = metricsTracker.compute(task);
@@ -1320,11 +1364,15 @@
     ref.stagePill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
     ref.stagePill.classList.toggle("is-err", task.state === "failed");
 
-    ref.pctEl.textContent = `${stats.pct}%`;
+    const isRe = task.engine === "re";
+    if (ref.reBadge) ref.reBadge.hidden = !isRe;
+
+    const pct = isRe && typeof task.progress === "number" ? task.progress : stats.pct;
+    ref.pctEl.textContent = `${pct}%`;
     ref.pctEl.classList.toggle("is-done", isDone);
     ref.pctEl.classList.toggle("is-err", isErr);
 
-    const canPause = !task.finished && (task.state === "downloading" || task.state === "paused" || task.state === "preparing");
+    const canPause = !isRe && !task.finished && (task.state === "downloading" || task.state === "paused" || task.state === "preparing");
     ref.pauseBtn.hidden = !canPause;
     if (canPause) {
       const mode = isPaused ? "resume" : "pause";
@@ -1336,28 +1384,47 @@
       }
     }
 
-    ref.retryBtn.hidden = !(isErr && Boolean(task.streamKey));
+    ref.retryBtn.hidden = !(isErr && !isRe && Boolean(task.streamKey));
 
     const actText = task.finished ? "Clear" : "Cancel";
     if (ref.actBtn.textContent !== actText) ref.actBtn.textContent = actText;
 
-    ref.track.setAttribute("aria-valuenow", String(stats.pct));
+    ref.track.setAttribute("aria-valuenow", String(pct));
     ref.track.setAttribute("aria-label", `${labelName} download progress`);
-    ref.fill.style.transform = `scaleX(${Math.max(0, Math.min(1, stats.pct / 100))})`;
+    ref.fill.style.transform = `scaleX(${Math.max(0, Math.min(1, pct / 100))})`;
     ref.fill.classList.toggle("is-done", isDone);
     ref.fill.classList.toggle("is-warn", isPaused || task.state === "cancelled");
     ref.fill.classList.toggle("is-err", task.state === "failed");
 
-    const metaParts = [stats.sizeStr];
+    const metaParts = [isRe ? "" : stats.sizeStr];
     if (stats.totalSegs > 0 && !task.finished) metaParts.push(`${stats.doneSegs}/${stats.totalSegs} segs`);
-    if (stats.speedStr) metaParts.push(stats.speedStr);
-    if (stats.etaStr) metaParts.push(`~${stats.etaStr}`);
+    const speedDisplay = (isRe && task.speedText) ? task.speedText : stats.speedStr;
+    const etaDisplay = (isRe && task.etaText) ? task.etaText : stats.etaStr;
+    if (speedDisplay) metaParts.push(speedDisplay);
+    if (etaDisplay) metaParts.push(`~${etaDisplay}`);
     const metaText = metaParts.filter(Boolean).join(" · ");
     ref.metaEl.textContent = metaText;
     ref.metaEl.title = metaText;
 
     const errMsg = (task.state === "failed" && task.error) ? String(task.error) : "";
     ref.errEl.hidden = !errMsg;
+    if (errMsg) {
+      const needsSetup = task.errorCode === "BINARY_NOT_FOUND" || task.errorCode === "BRIDGE_NOT_INSTALLED";
+      const sig = `${errMsg}|${needsSetup ? 1 : 0}`;
+      if (ref.errEl.dataset.sig !== sig) {
+        ref.errEl.dataset.sig = sig;
+        ref.errEl.replaceChildren(document.createTextNode(errMsg));
+        if (needsSetup) {
+          const setupLink = document.createElement("a");
+          setupLink.href = globalThis.__LGH_BRIDGE_PROTO__?.BRIDGE_SETUP_URL || "https://github.com/poVvisal/Mega-Grab/blob/main/bridge/bin/README.md";
+          setupLink.target = "_blank";
+          setupLink.rel = "noopener noreferrer";
+          setupLink.textContent = " Setup guide";
+          setupLink.style.cssText = "color:var(--lgh-accent);text-decoration:underline;font-weight:600;margin-left:4px;";
+          ref.errEl.appendChild(setupLink);
+        }
+      }
+    }
     if (errMsg && ref.errEl.textContent !== errMsg) ref.errEl.textContent = errMsg;
   }
 
@@ -1491,7 +1558,7 @@
     const hiddenSmallCount = unclaimed.filter(isBelowMinSize).length;
     const sizeFiltered = showSmallMedia ? unclaimed : unclaimed.filter((s) => !isBelowMinSize(s));
 
-    const counts = { video: 0, audio: 0, file: 0 };
+    const counts = { video: 0, image: 0, audio: 0, file: 0 };
     for (const s of sizeFiltered) {
       const c = getStreamCategory(s);
       if (counts[c] !== undefined) counts[c]++;
@@ -1532,6 +1599,7 @@
       const tabs = [
         { id: "all", label: `All (${sizeFiltered.length})` },
         ...(counts.video > 0 ? [{ id: "video", label: `Video (${counts.video})` }] : []),
+        ...(counts.image > 0 ? [{ id: "image", label: `Images (${counts.image})` }] : []),
         ...(counts.audio > 0 ? [{ id: "audio", label: `Audio (${counts.audio})` }] : []),
         ...(counts.file > 0 ? [{ id: "file", label: `Files (${counts.file})` }] : []),
       ];
@@ -1570,6 +1638,7 @@
     const groups = activeCategoryFilter === "all"
       ? [
           { id: "video", title: "Videos", items: visibleStreams.filter((s) => getStreamCategory(s) === "video") },
+          { id: "image", title: "Images", items: visibleStreams.filter((s) => getStreamCategory(s) === "image") },
           { id: "audio", title: "Audio", items: visibleStreams.filter((s) => getStreamCategory(s) === "audio") },
           { id: "file", title: "Files", items: visibleStreams.filter((s) => getStreamCategory(s) === "file") },
         ].filter((g) => g.items.length > 0)
@@ -1593,7 +1662,7 @@
 
         const glyph = document.createElement("div");
         glyph.className = "lgh-glyph";
-        glyph.innerHTML = lucideIcon(cat === "audio" ? "music" : cat === "file" ? "fileText" : "film", 15, 2);
+        glyph.innerHTML = lucideIcon(cat === "audio" ? "music" : cat === "image" ? "camera" : cat === "file" ? "fileText" : "film", 15, 2);
 
         const info = document.createElement("div");
         info.className = "lgh-stream-info";
@@ -1663,6 +1732,19 @@
         const dlBtn = document.createElement("button");
         dlBtn.type = "button";
         dlBtn.className = "lgh-dl-btn";
+        if (s.hasUnsupportedDrm) {
+          const drmTip = s.drmReason || "DRM-protected stream cannot be downloaded";
+          const drmPill = document.createElement("span");
+          drmPill.className = "lgh-badge";
+          drmPill.textContent = "DRM";
+          drmPill.title = drmTip;
+          drmPill.style.cssText = "background:rgba(239,68,68,.18);color:#ef4444;border:1px solid rgba(239,68,68,.45);margin-left:6px;font-weight:700;";
+          name.appendChild(drmPill);
+          dlBtn.disabled = true;
+          dlBtn.title = drmTip;
+          queueBtn.disabled = true;
+          queueBtn.title = drmTip;
+        }
         dlBtn.innerHTML = `${lucideIcon("download", 14, 2.1)}<span>Download</span>`;
         dlBtn.addEventListener("click", () => trigger(false));
 
@@ -1762,6 +1844,121 @@
         }
         actions.append(queueBtn, dlBtn);
         row.appendChild(actions);
+
+        const bridgeProto = globalThis.__LGH_BRIDGE_PROTO__;
+        const streamTargetUrl = s.url || s.masterUrl || "";
+        if (bridgeProto && streamTargetUrl && /^https?:\/\//i.test(streamTargetUrl)) {
+          const isBinaryMissing = bridgeStatus?.code === "BINARY_NOT_FOUND" || bridgeStatus?.binaryFound === false;
+          const bRow = document.createElement("div");
+          bRow.style.cssText = "display:flex;align-items:center;flex-wrap:wrap;gap:6px;margin-top:6px;padding-top:6px;border-top:1px dashed var(--lgh-border);";
+
+          const sendReBtn = document.createElement("button");
+          sendReBtn.type = "button";
+          sendReBtn.className = "lgh-ghost-pill";
+          sendReBtn.innerHTML = `${lucideIcon("terminal", 11, 2)}<span>Send to RE</span>`;
+          sendReBtn.disabled = isBinaryMissing;
+          sendReBtn.title = isBinaryMissing
+            ? "N_m3u8DL-RE binary not found. Place it in bridge/bin/ or set N_M3U8DL_RE_PATH."
+            : "Dispatch stream to local N_m3u8DL-RE bridge";
+
+          const keyBtn = document.createElement("button");
+          keyBtn.type = "button";
+          keyBtn.className = "lgh-ghost-pill";
+          keyBtn.innerHTML = `${lucideIcon("key", 11, 2)}<span>Key</span>`;
+          keyBtn.disabled = isBinaryMissing;
+          keyBtn.title = "Optional user-supplied --key (in-memory only)";
+
+          const copyBtn = document.createElement("button");
+          copyBtn.type = "button";
+          copyBtn.className = "lgh-ghost-pill";
+          copyBtn.innerHTML = `${lucideIcon("copy", 11, 2)}<span>Copy CLI</span>`;
+          copyBtn.title = "Copy redacted N_m3u8DL-RE command";
+
+          const keyWrap = document.createElement("div");
+          keyWrap.style.cssText = "display:flex;width:100%;margin-top:4px;";
+          keyWrap.hidden = true;
+          const keyInput = document.createElement("input");
+          keyInput.type = "password";
+          keyInput.autocomplete = "off";
+          keyInput.spellcheck = false;
+          keyInput.placeholder = "Optional KID:KEY or KEY (never saved)";
+          keyInput.style.cssText = "flex:1 1 auto;min-width:0;height:24px;padding:0 8px;border:1px solid var(--lgh-border);border-radius:6px;background:var(--lgh-surface);color:var(--lgh-ink);font:500 11px/1 var(--lgh-font-mono);";
+          keyWrap.appendChild(keyInput);
+
+          keyBtn.addEventListener("click", () => {
+            keyWrap.hidden = !keyWrap.hidden;
+            if (!keyWrap.hidden) keyInput.focus();
+          });
+
+          const resolveReUrl = () => {
+            const chosen = selectEl ? selectEl.value : (selectedVariants.get(s.streamKey) || s.defaultVariantId || null);
+            if (chosen && Array.isArray(s.variants)) {
+              const v = s.variants.find((item) => item.id === chosen);
+              if (v?.url) return { url: v.url, variantId: chosen };
+            }
+            return { url: streamTargetUrl, variantId: chosen };
+          };
+
+          sendReBtn.addEventListener("click", () => {
+            const { url, variantId } = resolveReUrl();
+            const rawKey = keyInput.value.trim();
+            keyInput.value = "";
+            keyWrap.hidden = true;
+            const wantSub = subCheckEl ? Boolean(subCheckEl.checked) : (settings.downloadSubtitles !== false);
+            postToBridge("bridge-download", {
+              streamKey: s.streamKey,
+              variantId,
+              url,
+              keyMaterial: rawKey,
+              downloadSubtitle: wantSub,
+              customTitle: labelTxt,
+            });
+            showBarToast("Dispatched to N_m3u8DL-RE.", "ok");
+          });
+
+          copyBtn.addEventListener("click", async () => {
+            try {
+              const { url } = resolveReUrl();
+              const headers = { ...(s.requestHeaders || {}) };
+              if (!headers.Referer && !headers.referer && (s.pageUrl || location.href)) {
+                headers.Referer = s.pageUrl || location.href;
+              }
+              const args = bridgeProto.buildN_m3u8DLArgs({
+                url,
+                headers,
+                saveName: bridgeProto.toSafeSaveName(labelTxt, "mega-grab-video"),
+                options: {
+                  saveDir: settings.bridgeSaveDir || "~/Downloads/mega-grab/video",
+                  remuxMp4: settings.remuxMp4 !== false,
+                  downloadSubtitles: subCheckEl ? Boolean(subCheckEl.checked) : (settings.downloadSubtitles !== false),
+                },
+              }, { hasFfmpeg: true });
+              const isWin = /Win/i.test(navigator.platform || navigator.userAgent || "");
+              const cmd = bridgeProto.formatShellCommand("N_m3u8DL-RE", args, {
+                shell: isWin ? "powershell" : "posix",
+                redact: true,
+              });
+              await navigator.clipboard.writeText(cmd);
+              showBarToast("Copied N_m3u8DL-RE command.", "ok");
+            } catch (err) {
+              showBarToast(err?.message || "Could not copy CLI command.", "error");
+            }
+          });
+
+          bRow.append(sendReBtn, keyBtn, copyBtn);
+          if (isBinaryMissing) {
+            const setupLink = document.createElement("a");
+            setupLink.href = bridgeProto.BRIDGE_SETUP_URL;
+            setupLink.target = "_blank";
+            setupLink.rel = "noopener noreferrer";
+            setupLink.textContent = "Install binary";
+            setupLink.style.cssText = "color:var(--lgh-accent);text-decoration:underline;font:600 11px/1 var(--lgh-font-sans);margin-left:4px;";
+            bRow.appendChild(setupLink);
+          }
+          bRow.appendChild(keyWrap);
+          row.appendChild(bRow);
+        }
+
         streamsListEl.appendChild(row);
       }
     }
@@ -2025,7 +2222,11 @@
           prefetchEnabled: detail.settings.prefetchEnabled !== false,
           remuxMp4: detail.settings.remuxMp4 !== false,
           downloadSubtitles: detail.settings.downloadSubtitles !== false,
+          bridgeSaveDir: typeof detail.settings.bridgeSaveDir === "string" ? detail.settings.bridgeSaveDir : "",
         };
+      }
+      if (detail.bridgeStatus && typeof detail.bridgeStatus === "object") {
+        bridgeStatus = detail.bridgeStatus;
       }
       if (Array.isArray(detail.streams)) streams = detail.streams;
       if (Array.isArray(detail.tasks)) {
@@ -2047,6 +2248,7 @@
           prefetchEnabled: detail.settings.prefetchEnabled !== false,
           remuxMp4: detail.settings.remuxMp4 !== false,
           downloadSubtitles: detail.settings.downloadSubtitles !== false,
+          bridgeSaveDir: typeof detail.settings.bridgeSaveDir === "string" ? detail.settings.bridgeSaveDir : "",
         };
         if (settings.downloadSubtitles !== prevSub) {
           subOverrides.clear();
@@ -2096,6 +2298,22 @@
           openMenu = "downloads";
         }
         renderUI();
+      }
+      return;
+    }
+
+    if (type === "lgh:bridge-status") {
+      if (detail.status && typeof detail.status === "object") {
+        bridgeStatus = detail.status;
+        lastStreamsSignature = "";
+        renderUI();
+      }
+      return;
+    }
+
+    if (type === "lgh:bridge-result") {
+      if (detail.ok === false) {
+        showBarToast(detail.error || "Bridge dispatch failed.", "error");
       }
       return;
     }

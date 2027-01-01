@@ -1,0 +1,1 @@
+pass: Stage 02 verified (bridge/host.mjs --dry-run redacts --key and Authorization with zero leakage; bridge/install-host.mjs --dry-run generates Chrome/Edge/Firefox manifests and HKCU registry plan; all bridge/*.mjs pass node --check).

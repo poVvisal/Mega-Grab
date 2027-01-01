@@ -33,6 +33,25 @@ const CONTRACT_SYMBOLS = [
   ["src/shared/ui-core.js", "lucideIcon"],
   ["src/shared/tokens.css", "--lgh-accent"],
   ["src/stream-utils.js", "__LGH_UTILS__"],
+  ["src/stream-utils.js", "evaluateRangeResponse"],
+  ["src/stream-utils.js", "detectManifestDrm"],
+  ["src/stream-utils.js", "matchLanguageTag"],
+  ["src/shared/metadata.js", "__LGH_META__"],
+  ["src/shared/ledger.js", "__LGH_LEDGER__"],
+  ["src/shared/track-selector.js", "__LGH_TRACKS__"],
+  ["src/shared/subtitles.js", "__LGH_SUBS__"],
+  ["src/shared/filename-template.js", "__LGH_TEMPLATES__"],
+  ["src/shared/bridge-protocol.js", "__LGH_BRIDGE_PROTO__"],
+  ["src/shared/bridge-protocol.js", "BINARY_NOT_FOUND"],
+  ["src/shared/bridge-protocol.js", "com.megagrab.bridge"],
+  ["src/bridge-client.js", "__LGH_BRIDGE_CLIENT__"],
+  ["src/background.js", "lgh:bridge-download"],
+  ["bridge/native-framing.mjs", "MAX_FRAME_BYTES"],
+  ["bridge/process-manager.mjs", "sanitizeSaveName"],
+  ["src/social/facebook.js", "__LGH_SOCIAL_FB__"],
+  ["src/social/adapters.js", "__LGH_SOCIAL__"],
+  ["src/dash.js", "__LGH_DASH__"],
+  ["src/mp4-merge.js", "__LGH_MP4_MERGE__"],
   ["src/embed-extractors.js", "__LGH_EMBEDS__"],
   ["src/courses/adapters.js", "__LGH_COURSES__"],
   ["src/muxer.js", "__LGH_MUXER__"],
@@ -92,12 +111,18 @@ function linesOutsideFences(text) {
 }
 
 // 1. JS Syntax check
+const bridgeDir = path.join(ROOT, "bridge");
 const jsFiles = [
   ...collectFiles(path.join(ROOT, "src"), (name) => name.endsWith(".js"))
     .map((abs) => path.relative(ROOT, abs)),
   ...fs.readdirSync(path.join(ROOT, "scripts"))
     .filter((f) => f.endsWith(".mjs"))
     .map((f) => path.join("scripts", f)),
+  ...(fs.existsSync(bridgeDir)
+    ? fs.readdirSync(bridgeDir)
+        .filter((f) => f.endsWith(".mjs"))
+        .map((f) => path.join("bridge", f))
+    : []),
 ].sort();
 
 for (const rel of jsFiles) {
@@ -247,6 +272,48 @@ if (fs.existsSync(mapCheckScript) && fs.existsSync(mapLinksScript)) {
         .filter(Boolean)
         .join("\n") || err.message;
       errors.push(`map_links: ${msg}`);
+    }
+  }
+}
+
+// 5b. Build-time trust audit (first-party src/ and scripts/)
+const TRUST_DISALLOWED_PATTERNS = [
+  { name: "eval()", re: /\beval\s*\(/ },
+  { name: "new Function()", re: /\bnew\s+Function\s*\(/ },
+  { name: "analytics/telemetry endpoint", re: /https?:\/\/(?:www\.)?(?:google-analytics\.com|googletagmanager\.com|mixpanel\.com|segment\.io|amplitude\.com|sentry\.io)\b/i },
+];
+
+for (const rel of jsFiles) {
+  const posix = toPosix(rel);
+  if (!posix.startsWith("src/") && !posix.startsWith("bridge/")) continue;
+  const content = readText(posix);
+  for (const rule of TRUST_DISALLOWED_PATTERNS) {
+    if (rule.re.test(content)) {
+      errors.push(`trust-audit: ${posix}: disallowed ${rule.name}`);
+    }
+  }
+  if (posix === "bridge/process-manager.mjs" && /\bshell\s*:\s*true\b/.test(content)) {
+    errors.push(`trust-audit: ${posix}: disallowed shell: true in child_process.spawn`);
+  }
+  if (/\bimportScripts\s*\(/.test(content) && posix !== "src/background.js") {
+    errors.push(`trust-audit: ${posix}: disallowed importScripts() outside src/background.js`);
+  }
+}
+
+// Verify REQUIRED_RUNTIME_FILES in scripts/build.mjs covers all first-party src/ assets
+{
+  const buildText = readText("scripts/build.mjs");
+  const m = /const REQUIRED_RUNTIME_FILES = \[([\s\S]*?)\];/.exec(buildText);
+  if (m) {
+    const listed = new Set(Array.from(m[1].matchAll(/"([^"]+)"/g)).map((x) => x[1]));
+    const actualSrc = collectFiles(
+      path.join(ROOT, "src"),
+      (name) => /\.(?:js|css|html)$/.test(name) && name !== "firefox-chrome-shim.js"
+    ).map((abs) => toPosix(path.relative(path.join(ROOT, "src"), abs)));
+    for (const rel of actualSrc) {
+      if (!listed.has(rel)) {
+        errors.push(`trust-audit: src/${rel} missing from REQUIRED_RUNTIME_FILES in scripts/build.mjs`);
+      }
     }
   }
 }
