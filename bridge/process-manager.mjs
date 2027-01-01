@@ -25,6 +25,9 @@ import {
   redactString,
   formatShellCommand,
   parseProgressLine,
+  isPrerollUrl,
+  detectServiceName,
+  cleanMediaTitle,
 } from "./protocol.mjs";
 
 export { sanitizeSaveName };
@@ -39,6 +42,16 @@ function isExistingFile(filePath) {
     return Boolean(filePath) && fs.statSync(filePath).isFile();
   } catch {
     return false;
+  }
+}
+
+function listSubdirs(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join(dir, d.name));
+  } catch {
+    return [];
   }
 }
 
@@ -69,8 +82,10 @@ function resolveExecutable(names, { env = process.env, explicitEnvVar = "", binD
   };
 
   if (binDir) {
-    for (const p of expandCandidates(binDir)) {
-      if (isExistingFile(p)) return p;
+    for (const dir of [binDir, ...listSubdirs(binDir)]) {
+      for (const p of expandCandidates(dir)) {
+        if (isExistingFile(p)) return p;
+      }
     }
   }
 
@@ -84,6 +99,111 @@ function resolveExecutable(names, { env = process.env, explicitEnvVar = "", binD
   return "";
 }
 
+export function testExecutable(resolvedPath, versionFlag = "--version") {
+  return new Promise((resolve) => {
+    if (!resolvedPath || !isExistingFile(resolvedPath)) {
+      resolve({ ok: false, found: false, path: "", version: "", error: "Binary not found" });
+      return;
+    }
+    try {
+      execFile(resolvedPath, [versionFlag], { timeout: 5000, windowsHide: true }, (err, stdout, stderr) => {
+        if (err) {
+          resolve({
+            ok: false,
+            found: true,
+            path: resolvedPath,
+            version: "",
+            error: err.message || "Failed to execute binary",
+          });
+          return;
+        }
+        const firstLine = String(stdout || stderr || "")
+          .split(/\r?\n/)
+          .map((l) => l.trim())
+          .find(Boolean) || "ok";
+        resolve({
+          ok: true,
+          found: true,
+          path: resolvedPath,
+          version: firstLine.slice(0, 100),
+          error: "",
+        });
+      });
+    } catch (err) {
+      resolve({
+        ok: false,
+        found: true,
+        path: resolvedPath,
+        version: "",
+        error: err?.message || "Failed to execute binary",
+      });
+    }
+  });
+}
+
+function buildChildEnv(baseEnv, extraDirs = []) {
+  const env = { ...(baseEnv || process.env) };
+  const pathKey = Object.keys(env).find((k) => k.toLowerCase() === "path") || "PATH";
+  const existing = String(env[pathKey] || "").split(path.delimiter).filter(Boolean);
+  const merged = [];
+  const seen = new Set();
+  for (const dir of [...extraDirs, ...existing]) {
+    if (!dir) continue;
+    const norm = process.platform === "win32" ? dir.toLowerCase() : dir;
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    merged.push(dir);
+  }
+  env[pathKey] = merged.join(path.delimiter);
+  return env;
+}
+
+const MEDIA_EXTS = new Set([".mp4", ".mkv", ".ts", ".m4a", ".webm", ".mov", ".aac", ".mp3", ".flac", ".srt", ".vtt"]);
+
+export function findMediaFiles(dir) {
+  try {
+    return fs.readdirSync(dir, { withFileTypes: true })
+      .filter((e) => e.isFile() && MEDIA_EXTS.has(path.extname(e.name).toLowerCase()))
+      .map((e) => {
+        const full = path.join(dir, e.name);
+        const stat = fs.statSync(full);
+        return { name: e.name, path: full, size: stat.size, mtimeMs: stat.mtimeMs };
+      })
+      .filter((f) => f.size > 0);
+  } catch {
+    return [];
+  }
+}
+
+export function cleanIntermediates(dir) {
+  const exact = new Set(["meta.json", "raw.mpd", "raw.m3u8"]);
+  try {
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const hasMkv = entries.some(
+      (e) => e.isFile() && e.name.toLowerCase().endsWith(".mkv") && fs.statSync(path.join(dir, e.name)).size > 0
+    );
+    const exts = hasMkv
+      ? [".mp4", ".m4a", ".m4s", ".dec", ".init.mp4"]
+      : [".m4s", ".dec", ".init.mp4"];
+
+    for (const entry of entries) {
+      const full = path.join(dir, entry.name);
+      if (entry.isFile() && (exact.has(entry.name) || exts.some((ext) => entry.name.endsWith(ext)))) {
+        try { fs.unlinkSync(full); } catch {}
+      }
+    }
+  } catch {}
+}
+
+function extractBestErrorLine(tailText, fallback) {
+  const lines = String(tailText || "")
+    .split(/\r\n|\n|\r/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  const nonStack = lines.filter((l) => !/^at\s+/.test(l));
+  return nonStack.pop() || lines.pop() || fallback;
+}
+
 export function resolveBinary(opts = {}) {
   return resolveExecutable(["N_m3u8DL-RE"], {
     explicitEnvVar: "N_M3U8DL_RE_PATH",
@@ -94,6 +214,13 @@ export function resolveBinary(opts = {}) {
 export function resolveFfmpeg(opts = {}) {
   return resolveExecutable(["ffmpeg"], {
     explicitEnvVar: "FFMPEG_PATH",
+    ...opts,
+  });
+}
+
+export function resolveMkvmerge(opts = {}) {
+  return resolveExecutable(["mkvmerge"], {
+    explicitEnvVar: "MKVMERGE_PATH",
     ...opts,
   });
 }
@@ -137,24 +264,149 @@ export function createProcessManager({
   defaultSaveDir = getDefaultSaveDir(),
   tmpRoot = path.join(os.tmpdir(), "mega-grab-re"),
   spawnFn = spawn,
+  verifyOutput = spawnFn === spawn,
 } = {}) {
   const concurrencyLimit = Math.max(1, Number.isFinite(maxConcurrent) ? Math.floor(maxConcurrent) : DEFAULT_MAX_CONCURRENT);
   const running = new Map(); // taskId -> RunningEntry
   const queue = [];          // QueuedEntry[]
+  const taskStates = new Map(); // taskId -> latest snapshot for HTTP polling
+  const MAX_TASK_HISTORY = 100;
   let taskSeq = 0;
+
+  function updateTaskState(taskId, patch) {
+    if (!taskId) return;
+    const prev = taskStates.get(taskId) || {
+      taskId,
+      state: "queued",
+      percent: 0,
+      speedText: "",
+      etaText: "",
+      phase: "queued",
+      doneSegments: 0,
+      totalSegments: 0,
+      fileName: "",
+      outputPath: "",
+      error: "",
+      errorCode: "",
+      updatedAt: Date.now(),
+    };
+    const next = { ...prev, ...patch, updatedAt: Date.now() };
+    taskStates.set(taskId, next);
+    if (taskStates.size > MAX_TASK_HISTORY) {
+      const oldestKey = taskStates.keys().next().value;
+      if (oldestKey && !running.has(oldestKey)) taskStates.delete(oldestKey);
+    }
+  }
+
+  function getTaskStatus(taskId) {
+    const st = taskStates.get(taskId);
+    return st ? { ...st } : null;
+  }
+
+  function listTasks() {
+    return Array.from(taskStates.values()).map((st) => ({ ...st }));
+  }
+
+  async function probeTools() {
+    const caps = getCapabilities();
+    if (spawnFn !== spawn) {
+      return {
+        ...caps,
+        tools: {
+          downloader: {
+            ok: caps.binaryFound,
+            found: caps.binaryFound,
+            path: caps.binaryPath,
+            version: "",
+            error: caps.binaryFound ? "" : "Binary not found",
+          },
+          ffmpeg: {
+            ok: caps.ffmpegFound,
+            found: caps.ffmpegFound,
+            path: caps.ffmpegPath,
+            version: "",
+            error: caps.ffmpegFound ? "" : "Binary not found",
+          },
+          mkvmerge: {
+            ok: caps.mkvmergeFound,
+            found: caps.mkvmergeFound,
+            path: caps.mkvmergePath,
+            version: "",
+            error: caps.mkvmergeFound ? "" : "Binary not found",
+          },
+        },
+      };
+    }
+    const [downloader, ffmpeg, mkvmerge] = await Promise.all([
+      testExecutable(caps.binaryPath, "--version"),
+      testExecutable(caps.ffmpegPath, "-version"),
+      testExecutable(caps.mkvmergePath, "--version"),
+    ]);
+    return { ...caps, tools: { downloader, ffmpeg, mkvmerge } };
+  }
+
+  async function testNamedTool(tool, customPath = "") {
+    const key = String(tool || "downloader").toLowerCase();
+    const versionFlag = key === "ffmpeg" ? "-version" : "--version";
+    let resolved = "";
+    if (customPath && String(customPath).trim()) {
+      const cleaned = String(customPath).trim().replace(/^"|"$/g, "");
+      if (cleaned.includes("/") || cleaned.includes("\\")) {
+        resolved = isExistingFile(cleaned) ? cleaned : "";
+      } else {
+        resolved = resolveExecutable([cleaned], { env, binDir });
+      }
+    } else if (key === "ffmpeg") {
+      resolved = resolveFfmpeg({ env, binDir });
+    } else if (key === "mkvmerge") {
+      resolved = resolveMkvmerge({ env, binDir });
+    } else {
+      resolved = resolveBinary({ env, binDir });
+    }
+    if (spawnFn !== spawn) {
+      return {
+        ok: Boolean(resolved),
+        found: Boolean(resolved),
+        path: resolved,
+        version: "",
+        error: resolved ? "" : "Binary not found",
+      };
+    }
+    return testExecutable(resolved, versionFlag);
+  }
 
   function getCapabilities() {
     const binaryPath = resolveBinary({ env, binDir });
     const ffmpegPath = resolveFfmpeg({ env, binDir });
+    const mkvmergePath = resolveMkvmerge({ env, binDir });
     return {
       binaryFound: Boolean(binaryPath),
       binaryPath,
       ffmpegFound: Boolean(ffmpegPath),
       ffmpegPath,
       hasFfmpeg: Boolean(ffmpegPath),
+      mkvmergeFound: Boolean(mkvmergePath),
+      mkvmergePath,
+      hasMkvmerge: Boolean(mkvmergePath),
       defaultSaveDir,
+      binDir,
       maxConcurrent: concurrencyLimit,
     };
+  }
+
+  function resolveSaveLocation(validated, caps) {
+    if (validated.options.saveDir) {
+      return { saveDir: validated.options.saveDir, saveName: validated.saveName };
+    }
+    if (validated.options.organizeByService && (validated.pageUrl || validated.pageTitle)) {
+      const service = sanitizeSaveName(detectServiceName(validated.pageUrl));
+      const title = cleanMediaTitle(validated.pageTitle || validated.saveName || "Untitled", service);
+      return {
+        saveDir: path.join(caps.defaultSaveDir, service, title),
+        saveName: validated.saveName || title,
+      };
+    }
+    return { saveDir: caps.defaultSaveDir, saveName: validated.saveName };
   }
 
   function dryRunDownload(rawTask) {
@@ -163,12 +415,15 @@ export function createProcessManager({
     if (validated.saveName) {
       sanitizeSaveName(validated.saveName);
     }
+    const { saveDir, saveName } = resolveSaveLocation(validated, caps);
+    const effectiveTask = saveName !== validated.saveName ? { ...validated, saveName } : validated;
     const taskId = validated.taskId || `dry_${Date.now().toString(36)}_${++taskSeq}`;
     const tmpDir = validated.options.tmpDir || path.join(tmpRoot, taskId);
-    const args = buildN_m3u8DLArgs(validated, {
-      defaultSaveDir: caps.defaultSaveDir,
+    const args = buildN_m3u8DLArgs(effectiveTask, {
+      defaultSaveDir: saveDir,
       defaultTmpDir: tmpDir,
       hasFfmpeg: caps.hasFfmpeg,
+      hasMkvmerge: caps.hasMkvmerge,
     });
     const redactedArgs = redactArgs(args);
     const binaryLabel = caps.binaryPath || "N_m3u8DL-RE";
@@ -180,6 +435,9 @@ export function createProcessManager({
       binary: binaryLabel,
       binaryFound: caps.binaryFound,
       ffmpegFound: caps.ffmpegFound,
+      mkvmergeFound: caps.mkvmergeFound,
+      isPreroll: isPrerollUrl(validated.url),
+      saveDir,
       args: redactedArgs,
       command: formatShellCommand(binaryLabel, args, { shell, redact: true }),
     };
@@ -206,7 +464,8 @@ export function createProcessManager({
       return;
     }
 
-    const saveDir = validated.options.saveDir || caps.defaultSaveDir;
+    const { saveDir, saveName } = resolveSaveLocation(validated, caps);
+    const effectiveTask = saveName !== validated.saveName ? { ...validated, saveName } : validated;
     const ownsTmpDir = !validated.options.tmpDir;
     const tmpDir = validated.options.tmpDir || path.join(tmpRoot, taskId);
 
@@ -224,15 +483,36 @@ export function createProcessManager({
       return;
     }
 
-    const args = buildN_m3u8DLArgs(validated, {
+    const args = buildN_m3u8DLArgs(effectiveTask, {
       defaultSaveDir: saveDir,
       defaultTmpDir: tmpDir,
       hasFfmpeg: caps.hasFfmpeg,
+      hasMkvmerge: caps.hasMkvmerge,
     });
 
+    const startedAtMs = Date.now() - 1000;
+    const extraPathDirs = [
+      binDir,
+      caps.binaryPath ? path.dirname(caps.binaryPath) : "",
+      caps.ffmpegPath ? path.dirname(caps.ffmpegPath) : "",
+      caps.mkvmergePath ? path.dirname(caps.mkvmergePath) : "",
+    ];
+    const childEnv = buildChildEnv(env, extraPathDirs);
+
     const child = spawnFn(caps.binaryPath, args, {
+      cwd: saveDir,
+      env: childEnv,
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
+    });
+
+    updateTaskState(taskId, {
+      state: "running",
+      phase: "starting",
+      fileName: validated.saveName || "",
+      outputPath: saveDir,
+      error: "",
+      errorCode: "",
     });
 
     const runState = {
@@ -245,6 +525,7 @@ export function createProcessManager({
       timedOut: false,
       settled: false,
       lastStderr: "",
+      outputTail: "",
       lastEmitAt: 0,
       lastPhase: "",
       timeoutTimer: null,
@@ -266,8 +547,59 @@ export function createProcessManager({
       if (runState.timeoutTimer) clearTimeout(runState.timeoutTimer);
       running.delete(taskId);
       if (runState.tmpDir) safeRmDir(runState.tmpDir);
+      if (finalEvent.type === MSG_TYPES.DONE) {
+        updateTaskState(taskId, {
+          state: "done",
+          percent: 100,
+          phase: "done",
+          fileName: finalEvent.fileName || validated.saveName || "",
+          outputPath: finalEvent.outputPath || saveDir,
+        });
+      } else {
+        updateTaskState(taskId, {
+          state: finalEvent.code === "CANCELLED" ? "cancelled" : "error",
+          phase: finalEvent.code === "CANCELLED" ? "cancelled" : "error",
+          error: finalEvent.message || "Download failed",
+          errorCode: finalEvent.code || "ERROR",
+        });
+      }
       emitSafe(onEvent, finalEvent);
       pumpQueue();
+    };
+
+    const appendTail = (safeLine) => {
+      runState.outputTail = `${runState.outputTail}\n${safeLine}`.slice(-2400);
+    };
+
+    const emitParsedProgress = (safeLine) => {
+      const parsed = parseProgressLine(safeLine);
+      if (!parsed) return;
+      const now = Date.now();
+      const important = parsed.phase !== runState.lastPhase || parsed.percent === 100 || (now - runState.lastEmitAt) >= 200;
+      if (important) {
+        runState.lastEmitAt = now;
+        runState.lastPhase = parsed.phase;
+        updateTaskState(taskId, {
+          state: "running",
+          percent: parsed.percent,
+          speedText: parsed.speedText,
+          etaText: parsed.etaText,
+          doneSegments: parsed.doneSegments,
+          totalSegments: parsed.totalSegments,
+          phase: parsed.phase,
+        });
+        emitSafe(onEvent, {
+          type: MSG_TYPES.PROGRESS,
+          taskId,
+          percent: parsed.percent,
+          speedText: parsed.speedText,
+          etaText: parsed.etaText,
+          doneSegments: parsed.doneSegments,
+          totalSegments: parsed.totalSegments,
+          phase: parsed.phase,
+          line: safeLine,
+        });
+      }
     };
 
     let stdoutBuf = "";
@@ -278,26 +610,8 @@ export function createProcessManager({
       for (const rawLine of lines) {
         const safeLine = redactString(rawLine, secrets).trim();
         if (!safeLine) continue;
-        const parsed = parseProgressLine(safeLine);
-        const now = Date.now();
-        if (parsed) {
-          const important = parsed.phase !== runState.lastPhase || parsed.percent === 100 || (now - runState.lastEmitAt) >= 200;
-          if (important) {
-            runState.lastEmitAt = now;
-            runState.lastPhase = parsed.phase;
-            emitSafe(onEvent, {
-              type: MSG_TYPES.PROGRESS,
-              taskId,
-              percent: parsed.percent,
-              speedText: parsed.speedText,
-              etaText: parsed.etaText,
-              doneSegments: parsed.doneSegments,
-              totalSegments: parsed.totalSegments,
-              phase: parsed.phase,
-              line: safeLine,
-            });
-          }
-        }
+        appendTail(safeLine);
+        emitParsedProgress(safeLine);
       }
     };
 
@@ -310,6 +624,8 @@ export function createProcessManager({
         const safeLine = redactString(rawLine, secrets).trim();
         if (!safeLine) continue;
         runState.lastStderr = safeLine;
+        appendTail(safeLine);
+        emitParsedProgress(safeLine);
         emitSafe(onEvent, {
           type: MSG_TYPES.STDERR,
           taskId,
@@ -366,6 +682,34 @@ export function createProcessManager({
         return;
       }
       if (code === 0) {
+        if (verifyOutput) {
+          cleanIntermediates(saveDir);
+          const produced = findMediaFiles(saveDir).filter((f) => f.mtimeMs >= startedAtMs);
+          if (produced.length === 0) {
+            const detail = extractBestErrorLine(runState.outputTail, "");
+            finish({
+              type: MSG_TYPES.ERROR,
+              taskId,
+              code: "NO_MEDIA_PRODUCED",
+              exitCode: 0,
+              message: redactString(
+                `N_m3u8DL-RE exited 0 but no media file was produced in ${saveDir}${detail ? ` (${detail})` : ""}`,
+                secrets
+              ),
+            });
+            return;
+          }
+          const primary = produced.sort((a, b) => b.size - a.size)[0];
+          finish({
+            type: MSG_TYPES.DONE,
+            taskId,
+            ok: true,
+            exitCode: 0,
+            fileName: primary.name,
+            outputPath: primary.path,
+          });
+          return;
+        }
         finish({
           type: MSG_TYPES.DONE,
           taskId,
@@ -376,16 +720,17 @@ export function createProcessManager({
         });
         return;
       }
+      const bestErr = extractBestErrorLine(
+        runState.lastStderr ? `${runState.outputTail}\n${runState.lastStderr}` : runState.outputTail,
+        `N_m3u8DL-RE exited abnormally (code ${code ?? "null"})`
+      );
       finish({
         type: MSG_TYPES.ERROR,
         taskId,
         code: "PROCESS_FAILED",
         exitCode: code,
         signal: signal || null,
-        message: redactString(
-          runState.lastStderr || `N_m3u8DL-RE exited abnormally (code ${code ?? "null"})`,
-          secrets
-        ),
+        message: redactString(bestErr, secrets),
       });
     });
   }
@@ -436,6 +781,12 @@ export function createProcessManager({
 
     if (running.size >= concurrencyLimit) {
       queue.push(entry);
+      updateTaskState(taskId, {
+        state: "queued",
+        phase: "queued",
+        fileName: validated.saveName || "",
+        outputPath: validated.options.saveDir || caps.defaultSaveDir,
+      });
       emitSafe(onEvent, {
         type: MSG_TYPES.ACK,
         taskId,
@@ -446,6 +797,12 @@ export function createProcessManager({
       return { accepted: true, taskId, queued: true, position: queue.length };
     }
 
+    updateTaskState(taskId, {
+      state: "running",
+      phase: "starting",
+      fileName: validated.saveName || "",
+      outputPath: validated.options.saveDir || caps.defaultSaveDir,
+    });
     emitSafe(onEvent, {
       type: MSG_TYPES.ACK,
       taskId,
@@ -460,6 +817,12 @@ export function createProcessManager({
     const qIdx = queue.findIndex((item) => item.taskId === taskId);
     if (qIdx >= 0) {
       const [removed] = queue.splice(qIdx, 1);
+      updateTaskState(taskId, {
+        state: "cancelled",
+        phase: "cancelled",
+        error: "Queued download cancelled.",
+        errorCode: "CANCELLED",
+      });
       emitSafe(removed.onEvent, {
         type: MSG_TYPES.ERROR,
         taskId,
@@ -506,11 +869,15 @@ export function createProcessManager({
 
   return {
     getCapabilities,
+    probeTools,
+    testNamedTool,
     dryRunDownload,
     spawnDownload,
     enqueueDownload: spawnDownload,
     cancel,
     killAll,
     getStats,
+    getTaskStatus,
+    listTasks,
   };
 }

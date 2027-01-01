@@ -21,13 +21,19 @@ import {
   formatShellCommand,
   parseProgressLine,
   stripSecretsFromRecord,
+  isPrerollUrl,
+  detectServiceName,
+  extractEpisodeTag,
+  cleanMediaTitle,
 } from "../bridge/protocol.mjs";
 import {
   MAX_FRAME_BYTES,
   encodeFrame,
   createFrameDecoder,
 } from "../bridge/native-framing.mjs";
-import { createProcessManager } from "../bridge/process-manager.mjs";
+import { createProcessManager, cleanIntermediates } from "../bridge/process-manager.mjs";
+import { createHttpServer } from "../bridge/host.mjs";
+import { createToolInstaller } from "../bridge/tool-installer.mjs";
 import { computeInstallPlan } from "../bridge/install-host.mjs";
 
 const ROOT = path.resolve(import.meta.dirname, "..");
@@ -472,5 +478,285 @@ describe("Phase 5.5: End-to-End Native Messaging Host Subprocess & Installer Pla
     );
     assert.equal(linuxPlan.manifests.length, 1);
     assert.deepEqual(linuxPlan.manifests[0].content.allowed_extensions, ["mega-grab@mega-grab.local"]);
+  });
+});
+
+describe("Phase 5.6: Process Manager Spawn Hygiene, Output Verification & HTTP Companion", () => {
+  it("sets cwd to saveDir, prepends binDir to PATH, verifies output, and cleans intermediates", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "mg-phaseA-"));
+    const binDir = path.join(tmpBase, "bin");
+    const saveDir = path.join(tmpBase, "out");
+    fs.mkdirSync(binDir, { recursive: true });
+    const fakeBin = path.join(binDir, process.platform === "win32" ? "N_m3u8DL-RE.exe" : "N_m3u8DL-RE");
+    fs.writeFileSync(fakeBin, "stub");
+
+    const okMock = path.join(tmpBase, "ok-writer.mjs");
+    fs.writeFileSync(
+      okMock,
+      'import fs from "node:fs"; fs.writeFileSync("video.mp4", "0123456789"); fs.writeFileSync("raw.m3u8", "#EXTM3U");'
+    );
+    const emptyMock = path.join(tmpBase, "empty.mjs");
+    fs.writeFileSync(emptyMock, 'console.log("INFO: Nothing to download");');
+
+    let capturedOpts = null;
+    try {
+      // 1. Verify cwd + PATH + intermediate cleanup + DONE
+      const pmOk = createProcessManager({
+        env: { PATH: "" },
+        binDir,
+        defaultSaveDir: saveDir,
+        tmpRoot: path.join(tmpBase, "tmp"),
+        verifyOutput: true,
+        spawnFn: (_bin, _args, opts) => {
+          capturedOpts = opts;
+          return spawn(process.execPath, [okMock], opts);
+        },
+      });
+
+      const okEvents = [];
+      await new Promise((resolve) => {
+        pmOk.spawnDownload({ taskId: "t_ok", url: "https://example.com/a.m3u8", saveName: "video" }, (ev) => {
+          okEvents.push(ev);
+          if (ev.type === "DONE" || ev.type === "ERROR") resolve();
+        });
+      });
+
+      assert.equal(capturedOpts.cwd, saveDir);
+      const pathKey = Object.keys(capturedOpts.env).find((k) => k.toLowerCase() === "path");
+      assert.ok(String(capturedOpts.env[pathKey]).includes(binDir));
+      const doneEv = okEvents.find((e) => e.type === "DONE");
+      assert.ok(doneEv);
+      assert.equal(doneEv.fileName, "video.mp4");
+      assert.equal(fs.existsSync(path.join(saveDir, "raw.m3u8")), false);
+
+      // 2. Verify NO_MEDIA_PRODUCED when exit 0 writes no media file
+      const emptyDir = path.join(tmpBase, "empty-out");
+      const pmEmpty = createProcessManager({
+        env: { PATH: "" },
+        binDir,
+        defaultSaveDir: emptyDir,
+        tmpRoot: path.join(tmpBase, "tmp2"),
+        verifyOutput: true,
+        spawnFn: (_bin, _args, opts) => spawn(process.execPath, [emptyMock], opts),
+      });
+
+      const emptyEvents = [];
+      await new Promise((resolve) => {
+        pmEmpty.spawnDownload({ taskId: "t_empty", url: "https://example.com/b.m3u8" }, (ev) => {
+          emptyEvents.push(ev);
+          if (ev.type === "DONE" || ev.type === "ERROR") resolve();
+        });
+      });
+
+      const errEv = emptyEvents.find((e) => e.type === "ERROR");
+      assert.ok(errEv);
+      assert.equal(errEv.code, "NO_MEDIA_PRODUCED");
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("serves HTTP companion /status, enforces extension origin CORS, and polls /download/status", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "mg-http-"));
+    const fakeBin = path.join(tmpBase, process.platform === "win32" ? "N_m3u8DL-RE.exe" : "N_m3u8DL-RE");
+    fs.writeFileSync(fakeBin, "stub");
+    const quickMock = path.join(tmpBase, "quick.mjs");
+    fs.writeFileSync(quickMock, 'setTimeout(() => { console.log("Vid 1080p | 100.00% | 9.0MB/s | 00:00:00"); }, 60);');
+
+    const pm = createProcessManager({
+      env: { N_M3U8DL_RE_PATH: fakeBin, PATH: "" },
+      binDir: tmpBase,
+      defaultSaveDir: path.join(tmpBase, "out"),
+      tmpRoot: path.join(tmpBase, "tmp"),
+      spawnFn: (_bin, _args, opts) => spawn(process.execPath, [quickMock], opts),
+    });
+    const { server } = createHttpServer(pm, { port: 0, token: "test-tok" });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const extOrigin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    try {
+      // 1. Extension Origin allowed on /status with CORS header
+      const stRes = await fetch(`${base}/status`, { headers: { Origin: extOrigin } });
+      assert.equal(stRes.status, 200);
+      assert.equal(stRes.headers.get("access-control-allow-origin"), extOrigin);
+      const stBody = await stRes.json();
+      assert.equal(stBody.status, "ok");
+      assert.equal(stBody.binaryFound, true);
+
+      // 2. Arbitrary web origin rejected on POST /download
+      const badRes = await fetch(`${base}/download`, {
+        method: "POST",
+        headers: { Origin: "https://evil.example.com", "Content-Type": "application/json" },
+        body: JSON.stringify({ url: "https://example.com/a.m3u8" }),
+      });
+      assert.equal(badRes.status, 403);
+
+      // 3. Extension Origin accepted on POST /download and pollable via GET /download/status
+      const dlRes = await fetch(`${base}/download`, {
+        method: "POST",
+        headers: { Origin: extOrigin, "Content-Type": "application/json" },
+        body: JSON.stringify({ taskId: "http_t1", url: "https://example.com/a.m3u8", saveName: "clip" }),
+      });
+      assert.equal(dlRes.status, 200);
+      const dlBody = await dlRes.json();
+      assert.equal(dlBody.ok, true);
+      assert.equal(dlBody.taskId, "http_t1");
+
+      let finalStatus = null;
+      for (let i = 0; i < 30; i++) {
+        const pollRes = await fetch(`${base}/download/status?id=http_t1`, { headers: { Origin: extOrigin } });
+        const pollBody = await pollRes.json();
+        if (pollBody.state === "done" || pollBody.state === "error") {
+          finalStatus = pollBody;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 40));
+      }
+      assert.ok(finalStatus);
+      assert.equal(finalStatus.state, "done");
+      assert.equal(finalStatus.percent, 100);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("supports preroll detection, service/title/episode helpers, MKV+mkvmerge args, and MKV intermediate cleanup", () => {
+    assert.equal(isPrerollUrl("https://cdn.example.com/ads/preroll-intro.m3u8"), true);
+    assert.equal(isPrerollUrl("https://cdn.example.com/content/episode1.m3u8"), false);
+
+    assert.equal(detectServiceName("https://www.youtube.com/watch?v=123"), "YouTube");
+    assert.equal(detectServiceName("https://learn.coursera.org/lecture/1"), "Coursera");
+    assert.equal(detectServiceName("https://video.myacademy.org/lesson"), "Myacademy");
+
+    assert.equal(extractEpisodeTag("Show Name S1E3 - Pilot"), "S01E03");
+    assert.equal(extractEpisodeTag("Documentary Season 2 Episode 11"), "S02E11");
+    assert.equal(extractEpisodeTag("Standalone Movie"), "");
+
+    assert.equal(cleanMediaTitle("Intro to Rust | YouTube", "YouTube"), "Intro to Rust");
+    assert.equal(cleanMediaTitle("Lecture 04 - Watch Online", "Coursera"), "Lecture 04");
+
+    const mkvArgs = buildN_m3u8DLArgs(
+      {
+        url: "https://cdn.example.com/master.m3u8",
+        saveName: "lecture_04",
+        options: {
+          muxFormat: "mkv",
+          downloadAllAudio: true,
+          downloadSubtitles: true,
+          subFormat: "SRT",
+        },
+      },
+      { hasFfmpeg: true, hasMkvmerge: true }
+    );
+    assert.ok(mkvArgs.includes("-sa") && mkvArgs.includes("for=all"));
+    assert.ok(mkvArgs.includes("--sub-format") && mkvArgs.includes("SRT"));
+    assert.ok(mkvArgs.includes("-M") && mkvArgs.includes("format=mkv:muxer=mkvmerge"));
+
+    // organizeByService + preroll flag in dryRunDownload
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "mg-org-"));
+    try {
+      const pm = createProcessManager({
+        env: { PATH: "" },
+        binDir: tmpBase,
+        defaultSaveDir: path.join(tmpBase, "downloads"),
+      });
+      const dry = pm.dryRunDownload({
+        url: "https://cdn.example.com/ssai/bumper.m3u8",
+        pageUrl: "https://vimeo.com/123456",
+        pageTitle: "Short Film | Vimeo",
+        options: { organizeByService: true },
+      });
+      assert.equal(dry.isPreroll, true);
+      assert.equal(dry.saveDir, path.join(tmpBase, "downloads", "Vimeo", "Short Film"));
+
+      // cleanIntermediates removes .mp4/.m4a when a non-empty .mkv exists
+      const mkvDir = path.join(tmpBase, "mkv-clean");
+      fs.mkdirSync(mkvDir, { recursive: true });
+      fs.writeFileSync(path.join(mkvDir, "movie.mkv"), "mkv-bytes");
+      fs.writeFileSync(path.join(mkvDir, "movie.mp4"), "temp-video");
+      fs.writeFileSync(path.join(mkvDir, "movie.m4a"), "temp-audio");
+      fs.writeFileSync(path.join(mkvDir, "meta.json"), "{}");
+      cleanIntermediates(mkvDir);
+      assert.equal(fs.existsSync(path.join(mkvDir, "movie.mkv")), true);
+      assert.equal(fs.existsSync(path.join(mkvDir, "movie.mp4")), false);
+      assert.equal(fs.existsSync(path.join(mkvDir, "movie.m4a")), false);
+      assert.equal(fs.existsSync(path.join(mkvDir, "meta.json")), false);
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
+  });
+
+  it("installs tools via /tools/install and reports progress on /tools/install/status", async () => {
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), "mg-inst-"));
+    const binDir = path.join(tmpBase, "bin");
+    const binName = process.platform === "win32" ? "N_m3u8DL-RE.exe" : "N_m3u8DL-RE";
+
+    const installer = createToolInstaller({
+      binDir,
+      resolveFn: async () => ({
+        url: "https://example.invalid/re.zip",
+        filename: "re.zip",
+        binary: binName,
+      }),
+      fetchBuf: async (_url, _headers, onProgress) => {
+        onProgress?.(100, 10, 10);
+        return Buffer.from("fake-zip");
+      },
+      extractFn: async (_archive, destDir) => {
+        fs.writeFileSync(path.join(destDir, binName), "installed-binary");
+      },
+    });
+
+    const pm = createProcessManager({
+      env: { PATH: "" },
+      binDir,
+      spawnFn: () => { throw new Error("unused"); },
+    });
+    const { server } = createHttpServer(pm, { port: 0, token: "tok", toolInstaller: installer });
+    await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+    const { port } = server.address();
+    const base = `http://127.0.0.1:${port}`;
+    const extOrigin = "chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    try {
+      const startRes = await fetch(`${base}/tools/install`, {
+        method: "POST",
+        headers: { Origin: extOrigin, "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "downloader" }),
+      });
+      assert.equal(startRes.status, 202);
+
+      let finalSt = null;
+      for (let i = 0; i < 30; i++) {
+        const stRes = await fetch(`${base}/tools/install/status?tool=downloader`, { headers: { Origin: extOrigin } });
+        const stBody = await stRes.json();
+        if (stBody.state === "done" || stBody.state === "error") {
+          finalSt = stBody;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      assert.ok(finalSt);
+      assert.equal(finalSt.state, "done");
+      assert.equal(finalSt.progress, 100);
+      assert.equal(fs.existsSync(path.join(binDir, binName)), true);
+
+      const testRes = await fetch(`${base}/tools/test`, {
+        method: "POST",
+        headers: { Origin: extOrigin, "Content-Type": "application/json" },
+        body: JSON.stringify({ tool: "downloader" }),
+      });
+      assert.equal(testRes.status, 200);
+      const testBody = await testRes.json();
+      assert.equal(testBody.found, true);
+    } finally {
+      server.closeAllConnections?.();
+      await new Promise((resolve) => server.close(resolve));
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });

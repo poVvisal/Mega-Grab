@@ -226,9 +226,21 @@
     const taskId = payload.taskId ? String(payload.taskId).trim() : "";
     if (taskId) assertSafeControlFree(taskId, "taskId");
 
+    const pageUrl = payload.pageUrl ? String(payload.pageUrl).trim() : "";
+    if (pageUrl) assertSafeControlFree(pageUrl, "pageUrl");
+    const pageTitle = payload.pageTitle ? String(payload.pageTitle).trim() : "";
+    if (pageTitle) assertSafeControlFree(pageTitle, "pageTitle");
+
+    const rawMux = String(opts.muxFormat || "").trim().toLowerCase();
+    const muxFormat = rawMux === "mkv" || rawMux === "mp4" ? rawMux : "";
+    const rawSubFmt = String(opts.subFormat || "").trim().toUpperCase();
+    const subFormat = rawSubFmt === "SRT" || rawSubFmt === "VTT" ? rawSubFmt : "";
+
     return {
       taskId,
       url: parsedUrl.href,
+      pageUrl,
+      pageTitle,
       headers,
       keyMaterial,
       saveName,
@@ -236,7 +248,11 @@
         saveDir,
         tmpDir,
         remuxMp4: opts.remuxMp4 !== false,
+        muxFormat,
+        downloadAllAudio: Boolean(opts.downloadAllAudio),
         downloadSubtitles: opts.downloadSubtitles !== false,
+        subFormat,
+        organizeByService: Boolean(opts.organizeByService),
         timeoutMs: typeof opts.timeoutMs === "number" && Number.isFinite(opts.timeoutMs) && opts.timeoutMs > 0
           ? Math.floor(opts.timeoutMs)
           : 0,
@@ -274,11 +290,20 @@
       args.push("--key", line);
     }
 
-    if (req.options.downloadSubtitles !== false) {
-      args.push("-ss", "all");
+    if (req.options.downloadAllAudio) {
+      args.push("-sa", "for=all");
     }
 
-    if (req.options.remuxMp4 !== false && capabilities.hasFfmpeg) {
+    if (req.options.downloadSubtitles !== false) {
+      args.push("-ss", "all");
+      if (req.options.subFormat) {
+        args.push("--sub-format", req.options.subFormat);
+      }
+    }
+
+    if (req.options.muxFormat === "mkv") {
+      args.push("-M", capabilities.hasMkvmerge ? "format=mkv:muxer=mkvmerge" : "format=mkv");
+    } else if (req.options.remuxMp4 !== false && capabilities.hasFfmpeg) {
       args.push("-M", "format=mp4");
     }
 
@@ -455,6 +480,71 @@
     return out;
   }
 
+  const PREROLL_URL_RE = /\b(preroll|pre-roll|bumper|trailer|promo|ads?[-_]?break|interstitial|ssai)\b/i;
+
+  function isPrerollUrl(url) {
+    return PREROLL_URL_RE.test(String(url || ""));
+  }
+
+  const SERVICE_NAME_MAP = {
+    "youtube.com": "YouTube",
+    "youtu.be": "YouTube",
+    "vimeo.com": "Vimeo",
+    "twitch.tv": "Twitch",
+    "dailymotion.com": "Dailymotion",
+    "facebook.com": "Facebook",
+    "instagram.com": "Instagram",
+    "tiktok.com": "TikTok",
+    "reddit.com": "Reddit",
+    "x.com": "X",
+    "twitter.com": "X",
+    "coursera.org": "Coursera",
+    "udemy.com": "Udemy",
+    "khanacademy.org": "Khan Academy",
+    "nebula.tv": "Nebula",
+    "archive.org": "Internet Archive",
+    "web.telegram.org": "Telegram",
+  };
+
+  function detectServiceName(pageUrl) {
+    if (!pageUrl) return "Web";
+    try {
+      const host = new URL(pageUrl).hostname.replace(/^www\./, "").toLowerCase();
+      for (const [domain, name] of Object.entries(SERVICE_NAME_MAP)) {
+        if (host === domain || host.endsWith("." + domain)) return name;
+      }
+      const parts = host.split(".");
+      const base = parts.length >= 2 ? parts[parts.length - 2] : host;
+      return base ? base.charAt(0).toUpperCase() + base.slice(1) : "Web";
+    } catch {
+      return "Web";
+    }
+  }
+
+  function extractEpisodeTag(text) {
+    const raw = String(text || "");
+    const m1 = raw.match(/\bS(\d{1,2})\s*E(\d{1,3})\b/i);
+    if (m1) {
+      return `S${m1[1].padStart(2, "0")}E${m1[2].padStart(2, "0")}`;
+    }
+    const m2 = raw.match(/\bSeason\s*(\d{1,2})[\s,:-]+Episode\s*(\d{1,3})\b/i);
+    if (m2) {
+      return `S${m2[1].padStart(2, "0")}E${m2[2].padStart(2, "0")}`;
+    }
+    return "";
+  }
+
+  function cleanMediaTitle(title, service = "") {
+    let s = String(title || "").trim();
+    if (service) {
+      const esc = service.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      s = s.replace(new RegExp(`\\s*[|\\-–—·]\\s*${esc}\\s*$`, "i"), "");
+      s = s.replace(new RegExp(`\\s+${esc}\\s*$`, "i"), "");
+    }
+    s = s.replace(/\s*[|\-–—]\s*(Watch|Stream|Play|Player|Online)\b.*$/i, "");
+    return toSafeSaveName(s, "Untitled");
+  }
+
   globalThis.__LGH_BRIDGE_PROTO__ = Object.freeze({
     BRIDGE_HOST_NAME,
     PROTOCOL_VERSION,
@@ -474,5 +564,9 @@
     formatShellCommand,
     parseProgressLine,
     stripSecretsFromRecord,
+    isPrerollUrl,
+    detectServiceName,
+    extractEpisodeTag,
+    cleanMediaTitle,
   });
 })();

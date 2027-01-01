@@ -610,4 +610,21 @@
       }
     }
   });
+
+  // --- EME hook relay (lgh-eme-hook → background) ---
+  window.addEventListener("message", (event) => {
+    if (event.source !== window) return;
+    const data = event.data;
+    if (!data || data.source !== "lgh-eme-hook") return;
+
+    try {
+      const runtime = globalThis.browser?.runtime ?? globalThis.chrome?.runtime;
+      runtime?.sendMessage?.({
+        type: data.type,
+        payload: data.payload,
+        messageType: data.messageType,
+        timestamp: data.timestamp,
+      })?.catch?.(() => {});
+    } catch {}
+  });
 })();

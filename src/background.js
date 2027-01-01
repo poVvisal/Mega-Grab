@@ -1274,6 +1274,31 @@
   // =========================================================================
 
   api.runtime.onMessage.addListener((msg, sender, sendResponse) => {
+    if (msg && msg.type === "LGH_LICENSE_RESPONSE") {
+      const tabId = sender.tab?.id ?? -1;
+      const latestStream = tabId >= 0 ? serializeStreams(getOrCreateTabEntry(tabId))[0] : null;
+      const payload = {
+        type: "DOWNLOAD_REQUEST",
+        url: msg.url || latestStream?.url || "",
+        title: msg.title || latestStream?.pageTitle || sender.tab?.title || "video",
+        licenseResponseB64: msg.payload,
+        keyMaterial: [],
+      };
+
+      try {
+        api.runtime.sendNativeMessage("com.megagrab.cdm", payload, (resp) => {
+          if (api.runtime.lastError) {
+            console.error("[NM]", api.runtime.lastError.message);
+          } else {
+            console.log("[NM] host response:", resp);
+          }
+        });
+      } catch (e) {
+        console.error("[NM] sendNativeMessage failed:", e);
+      }
+      return false;
+    }
+
     if (!msg || typeof msg.type !== "string" || !msg.type.startsWith("lgh:")) return false;
 
     (async () => {

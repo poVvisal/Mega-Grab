@@ -32,3 +32,18 @@ Desktop.ini
 *.swp
 *.swo
 *~
+
+# Widevine device credentials — never commit
+*.wvd
+client_id.bin
+private_key.pem
+device_private_key.pem
+device_client_id_blob.bin
+device.wvd
+
+# License capture dumps
+*.license
+*.license.bin
+
+# Native Messaging host manifests (contain absolute paths)
+native-host/

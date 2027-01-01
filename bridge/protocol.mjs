@@ -28,4 +28,8 @@ export const {
   formatShellCommand,
   parseProgressLine,
   stripSecretsFromRecord,
+  isPrerollUrl,
+  detectServiceName,
+  extractEpisodeTag,
+  cleanMediaTitle,
 } = PROTO;
